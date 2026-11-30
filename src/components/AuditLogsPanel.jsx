@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ShieldAlert, ShieldCheck, Activity, Key, LogIn, Monitor } from "lucide-react";
+import { authFetch } from "../services/api";
 
 function AuditLogsPanel() {
   const [logs, setLogs] = useState([]);
@@ -7,7 +8,7 @@ function AuditLogsPanel() {
   useEffect(() => {
       async function fetchLogs() {
           try {
-              const res = await fetch("/api/auth/audit-logs");
+              const res = await authFetch("/api/auth/audit-logs");
               if (!res.ok) return;
               const contentType = res.headers.get("content-type") || "";
               if (!contentType.includes("application/json")) return;

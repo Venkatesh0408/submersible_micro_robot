@@ -4,6 +4,7 @@ import { X, Box, Download, Loader2, AlertTriangle } from "lucide-react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { authFetch } from "../services/api";
 import { toast } from "./Toast";
 import "../styles/Preview3D.css";
 
@@ -34,15 +35,18 @@ export default function Preview3D({ open, image, onClose }) {
 
         (async () => {
             try {
-                const res = await fetch("/api/generate-3d", {
+                const res = await authFetch("/api/generate-3d", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ image }),
                     signal: controller.signal,
                 });
                 if (!res.ok) {
-                    let m = "3D generation failed.";
-                    try { m = (await res.json()).error || m; } catch { /* ignore */ }
+                    let m = `3D generation failed (HTTP ${res.status}).`;
+                    try {
+                        const errBody = await res.json();
+                        m = errBody.error || errBody.message || m;
+                    } catch { /* ignore */ }
                     throw new Error(m);
                 }
                 const blob = await res.blob();

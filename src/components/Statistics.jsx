@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { BrainCircuit, Image as ImageIcon, AlertTriangle, Target, Zap, Activity } from "lucide-react";
+import { authFetch } from "../services/api";
 import "../styles/Statistics.css";
 
 export default function Statistics() {
@@ -15,7 +16,7 @@ export default function Statistics() {
   useEffect(() => {
      async function fetchHistory() {
          try {
-             const res = await fetch("/api/analysis-history");
+             const res = await authFetch("/api/analysis-history");
              if (!res.ok) return;
              const contentType = res.headers.get("content-type") || "";
              if (!contentType.includes("application/json")) return;

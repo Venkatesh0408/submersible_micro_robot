@@ -2391,12 +2391,12 @@ function issueSessionToken(res: express.Response, user: { id: string | number; u
         phone: user.phone ?? null,
         role: user.role || "operator"
     };
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "1h" });
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "8h" });
     res.cookie("token", token, {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
         sameSite: "strict",
-        maxAge: 3600000
+        maxAge: 8 * 3600000
     });
     return { token, user: payload };
 }
@@ -2479,6 +2479,53 @@ app.all("/api/auth/login", loginLimiter, async (req, res) => {
         }
         logger.error("Login error", error);
         return res.status(500).json({ success: false, message: "Internal server error" });
+    }
+});
+
+// Exchanges a verified Supabase Auth access token for a backend Mission Control JWT session.
+app.post("/api/auth/supabase-session", loginLimiter, async (req, res) => {
+    try {
+        if (process.env.NODE_ENV === "production" && !JWT_CONFIGURED) {
+            return res.status(503).json({ success: false, message: "Authentication is not configured on the server." });
+        }
+
+        const accessToken = typeof req.body?.accessToken === "string" ? req.body.accessToken.trim() : "";
+        if (!accessToken) {
+            return res.status(400).json({ success: false, message: "Supabase access token is required." });
+        }
+
+        const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+        const supabaseKey = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || "").trim();
+        if (!supabaseUrl.startsWith("https://") || !supabaseKey) {
+            return res.status(503).json({ success: false, message: "Supabase auth is not configured on the server." });
+        }
+
+        const supaRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+            headers: {
+                apikey: supabaseKey,
+                Authorization: `Bearer ${accessToken}`,
+            },
+        });
+        if (!supaRes.ok) {
+            return res.status(401).json({ success: false, message: "Invalid or expired Supabase session" });
+        }
+
+        const supaUser = (await supaRes.json()) as { id?: string; email?: string; phone?: string };
+        if (!supaUser?.id) {
+            return res.status(401).json({ success: false, message: "Invalid or expired Supabase session" });
+        }
+
+        const { token, user } = issueSessionToken(res, {
+            id: supaUser.id,
+            username: supaUser.email || supaUser.phone || `supabase_${supaUser.id}`,
+            phone: supaUser.phone ?? null,
+            role: "operator",
+        });
+
+        return res.json({ success: true, user, token });
+    } catch (error) {
+        logger.error("Supabase session exchange error", error);
+        return res.status(503).json({ success: false, message: "Unable to verify Supabase session." });
     }
 });
 

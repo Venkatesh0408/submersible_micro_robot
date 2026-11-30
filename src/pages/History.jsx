@@ -3,6 +3,8 @@ import TopNav from "../components/TopNav";
 import { useNavigate } from "react-router-dom";
 import { generateInspectionReport } from "../utils/pdfGenerator";
 import { confirmDialog } from "../components/ConfirmDialog";
+import { authFetch, deleteAnalysisHistory } from "../services/api";
+import { toast } from "../components/Toast";
 import Header from "../components/Header";
 import "../styles/History.css";
 
@@ -17,7 +19,7 @@ export default function History() {
 
     const fetchHistory = async () => {
         try {
-            const res = await fetch("/api/analysis-history");
+            const res = await authFetch("/api/analysis-history");
             if (!res.ok) return;
             const contentType = res.headers.get("content-type") || "";
             if (!contentType.includes("application/json")) return;
@@ -137,7 +139,16 @@ export default function History() {
                         tone: 'danger',
                     });
                     if(ok) {
-                        await fetch('/api/analysis-history/' + selectedItem.id, { method: 'DELETE' });
+                        const delRes = await deleteAnalysisHistory(selectedItem.id);
+                        if (!delRes.ok) {
+                            let msg = `Failed to delete record (HTTP ${delRes.status})`;
+                            try {
+                                const errJson = await delRes.json();
+                                if (errJson?.message) msg = errJson.message;
+                            } catch {}
+                            toast.error(msg);
+                            return;
+                        }
                         setSelectedItem(null);
                         fetchHistory();
                     }

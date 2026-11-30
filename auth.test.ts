@@ -323,7 +323,117 @@ async function runTests() {
       delete process.env.MC_BACKEND_SECRET;
     }
 
-    console.log("\nALL 8 AUTHENTICATION TESTS PASSED!");
+    // 9. Image Analysis (/api/analyze-image) auth enforcement (401 without/guest/bad token, authorized with Bearer JWT)
+    console.log("Test 9: Verify /api/analyze-image enforces auth (401 on missing/guest/bad token) and accepts Bearer JWT...");
+    const noAuthAnalyzeRes = await fetch(`${baseUrl}/api/analyze-image`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image: "" }),
+    });
+    assert.equal(noAuthAnalyzeRes.status, 401, "Expected 401 without Authorization header");
+
+    const guestAnalyzeRes = await fetch(`${baseUrl}/api/analyze-image`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer guest-123456",
+      },
+      body: JSON.stringify({ image: "" }),
+    });
+    assert.equal(guestAnalyzeRes.status, 401, "Expected 401 for guest placeholder token");
+
+    const badJwtAnalyzeRes = await fetch(`${baseUrl}/api/analyze-image`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer invalid.jwt.token",
+      },
+      body: JSON.stringify({ image: "" }),
+    });
+    assert.equal(badJwtAnalyzeRes.status, 401, "Expected 401 for invalid JWT token");
+
+    const validJwtAnalyzeRes = await fetch(`${baseUrl}/api/analyze-image`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${loginOkData.token}`,
+      },
+      body: JSON.stringify({
+        image: "https://example.com/test.jpg",
+        missionName: "AuditTest",
+        inspectionArea: "Water Tank",
+      }),
+    });
+    assert.equal(validJwtAnalyzeRes.status, 400, "Expected valid Bearer JWT to pass auth and reach payload validation (400)");
+    const validAnalyzeData = await validJwtAnalyzeRes.json();
+    assert.match(validAnalyzeData.message, /base64/i);
+    console.log("  PASS");
+
+    // 10. Supabase access token exchange (/api/auth/supabase-session)
+    console.log("Test 10: Verify /api/auth/supabase-session verifies Supabase user and issues backend JWT...");
+    const realFetchSupa = globalThis.fetch;
+    const prevSupaUrl = process.env.SUPABASE_URL;
+    const prevSupaKey = process.env.SUPABASE_ANON_KEY;
+    process.env.SUPABASE_URL = "https://mock-supabase.supabase.co";
+    process.env.SUPABASE_ANON_KEY = "sb_anon_test";
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input);
+      if (url === "https://mock-supabase.supabase.co/auth/v1/user") {
+        const authHdr = init?.headers?.Authorization || init?.headers?.authorization;
+        if (authHdr === "Bearer valid-supa-access-token") {
+          return new Response(
+            JSON.stringify({ id: "supa-u-1", email: "oauth_pilot@example.com", phone: null }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ message: "Invalid JWT" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return realFetchSupa(input, init);
+    }) as typeof fetch;
+
+    try {
+      const badExchRes = await fetch(`${baseUrl}/api/auth/supabase-session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accessToken: "bad-supa-token" }),
+      });
+      assert.equal(badExchRes.status, 401);
+
+      const okExchRes = await fetch(`${baseUrl}/api/auth/supabase-session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accessToken: "valid-supa-access-token" }),
+      });
+      assert.equal(okExchRes.status, 200);
+      const exchData = await okExchRes.json();
+      assert.equal(exchData.success, true);
+      assert.equal(exchData.user.username, "oauth_pilot@example.com");
+      assert.equal(exchData.user.role, "operator");
+      assert.ok(exchData.token);
+
+      const exchAnalyzeRes = await fetch(`${baseUrl}/api/analyze-image`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${exchData.token}`,
+        },
+        body: JSON.stringify({ image: "https://example.com/test.jpg" }),
+      });
+      assert.equal(exchAnalyzeRes.status, 400, "Expected exchanged Supabase token to pass auth on /api/analyze-image");
+      console.log("  PASS");
+    } finally {
+      globalThis.fetch = realFetchSupa;
+      if (prevSupaUrl === undefined) delete process.env.SUPABASE_URL;
+      else process.env.SUPABASE_URL = prevSupaUrl;
+      if (prevSupaKey === undefined) delete process.env.SUPABASE_ANON_KEY;
+      else process.env.SUPABASE_ANON_KEY = prevSupaKey;
+    }
+
+    console.log("\nALL 10 AUTHENTICATION TESTS PASSED!");
   } finally {
     setAuthStore(originalStore);
     await new Promise<void>((resolve) => server.close(() => resolve()));

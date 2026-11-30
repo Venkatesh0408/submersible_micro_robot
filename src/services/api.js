@@ -1,36 +1,72 @@
 const BASE_URL = "";
 const REQUEST_TIMEOUT_MS = 8000;
+const ANALYZE_TIMEOUT_MS = 45000;
+
+export const AUTH_EXPIRED_EVENT = "vsty:auth-expired";
+
+export function getAuthToken() {
+    try {
+        return localStorage.getItem("token");
+    } catch {
+        return null;
+    }
+}
+
+export function isGuestToken(token) {
+    return typeof token === "string" && token.startsWith("guest-");
+}
+
+export function getAuthHeaders(extraHeaders = {}) {
+    const headers = { ...(extraHeaders || {}) };
+    const token = getAuthToken();
+    if (token && !headers["Authorization"] && !headers["authorization"]) {
+        headers["Authorization"] = `Bearer ${token}`;
+    }
+    return headers;
+}
+
+function notifyIfSessionExpired(resStatus, sentToken) {
+    if (resStatus === 401 && sentToken && !isGuestToken(sentToken) && typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+    }
+}
+
+export async function authFetch(url, options = {}) {
+    const { timeoutMs, signal: externalSignal, headers: extraHeaders, credentials, ...rest } = options;
+    const controller = timeoutMs || externalSignal ? new AbortController() : null;
+    let timeoutId = null;
+
+    if (controller) {
+        if (timeoutMs) {
+            timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        }
+        if (externalSignal) {
+            if (externalSignal.aborted) controller.abort();
+            else externalSignal.addEventListener("abort", () => controller.abort(), { once: true });
+        }
+    }
+
+    const token = getAuthToken();
+    try {
+        const res = await fetch(url, {
+            ...rest,
+            headers: getAuthHeaders(extraHeaders),
+            credentials: credentials ?? "include",
+            ...(controller ? { signal: controller.signal } : {})
+        });
+        notifyIfSessionExpired(res.status, token);
+        return res;
+    } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+    }
+}
 
 export async function safeFetchJson(url, options = {}) {
-    // Time-box every request so a hung backend can't leave the UI spinning.
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    // A caller-supplied signal (e.g. poll cancellation) also aborts this request.
-    if (options.signal) {
-        if (options.signal.aborted) controller.abort();
-        else options.signal.addEventListener('abort', () => controller.abort(), { once: true });
-    }
     try {
-        const token = localStorage.getItem('token');
-        const headers = {
-            ...(options.headers || {})
-        };
-        if (token && !headers['Authorization']) {
-            headers['Authorization'] = `Bearer ${token}`;
-        }
-        const res = await fetch(url, { ...options, headers, signal: controller.signal });
-        if (!res.ok) {
-            const contentType = res.headers.get("content-type") || "";
-            if (contentType.includes("application/json")) {
-                try {
-                    const text = await res.text();
-                    return JSON.parse(text);
-                } catch {
-                    return null;
-                }
-            }
-            return null;
-        }
+        const res = await authFetch(url, {
+            timeoutMs: REQUEST_TIMEOUT_MS,
+            ...options
+        });
         const contentType = res.headers.get("content-type") || "";
         if (!contentType.includes("application/json")) {
             return null;
@@ -43,8 +79,6 @@ export async function safeFetchJson(url, options = {}) {
     } catch (err) {
         console.warn(`safeFetchJson failed for ${url}:`, err);
         return null;
-    } finally {
-        clearTimeout(timeoutId);
     }
 }
 
@@ -268,6 +302,47 @@ export async function getDetections(){
 
 export async function runAI(){
     return await safeFetchJson(`${BASE_URL}/api/detect`);
+}
+
+export async function analyzeImage({ image, missionName, inspectionArea }) {
+    const res = await authFetch(`${BASE_URL}/api/analyze-image`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image, missionName, inspectionArea }),
+        timeoutMs: ANALYZE_TIMEOUT_MS
+    });
+    const contentType = res.headers.get("content-type") || "";
+    const text = await res.text();
+    let data = null;
+    if (contentType.includes("application/json") && text && !text.trim().startsWith("<")) {
+        try {
+            data = JSON.parse(text);
+        } catch {
+            data = null;
+        }
+    }
+    return {
+        ok: res.ok,
+        status: res.status,
+        data,
+        contentType,
+        isHtml: Boolean(text && text.trim().startsWith("<")),
+        message: data?.message || null
+    };
+}
+
+export async function saveAnalysisHistory(reportData) {
+    return await authFetch(`${BASE_URL}/api/analysis-history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(reportData)
+    });
+}
+
+export async function deleteAnalysisHistory(id) {
+    return await authFetch(`${BASE_URL}/api/analysis-history/${encodeURIComponent(id)}`, {
+        method: "DELETE"
+    });
 }
 
 // ======================================================

@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { useMission } from "../context/MissionContext";
 import { generateInspectionReport } from "../utils/pdfGenerator";
+import { authFetch, saveAnalysisHistory } from "../services/api";
+import { toast } from "./Toast";
 import { 
   FileText, 
   MapPin, 
@@ -149,7 +151,7 @@ export default function MissionReportColumn() {
   // Capture image from ESP32 camera endpoint
   const handleCaptureEspCam = async () => {
     try {
-      const res = await fetch("/api/esp-snapshot", { method: "POST" });
+      const res = await authFetch("/api/esp-snapshot", { method: "POST" });
       const data = await res.json();
       if (data.success && data.image) {
         setImage(data.image);
@@ -193,17 +195,21 @@ export default function MissionReportColumn() {
     };
 
     try {
-      const res = await fetch("/api/analysis-history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(reportData)
-      });
+      const res = await saveAnalysisHistory(reportData);
       if (res.ok) {
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 4000);
+      } else {
+        let msg = `Failed to save report (HTTP ${res.status})`;
+        try {
+          const errJson = await res.json();
+          if (errJson?.message) msg = errJson.message;
+        } catch {}
+        toast.error(msg);
       }
     } catch (err) {
       console.error("Save report error:", err);
+      toast.error("Failed to save report.");
     } finally {
       setSaving(false);
     }

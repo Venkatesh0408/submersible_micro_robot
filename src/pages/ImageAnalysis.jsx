@@ -2,6 +2,8 @@ import { useState, useRef, useEffect } from "react";
 import TopNav from "../components/TopNav";
 import { useNavigate } from "react-router-dom";
 import { useMission } from "../context/MissionContext";
+import { useAuth } from "../context/AuthContext";
+import { analyzeImage, authFetch, getAuthToken, isGuestToken } from "../services/api";
 import { toast } from "../components/Toast";
 import Gallery from "../components/Gallery";
 import Header from "../components/Header";
@@ -13,12 +15,17 @@ import "../styles/ImageAnalysis.css";
 export default function ImageAnalysis() {
     const navigate = useNavigate();
     const { missionName, inspectionArea } = useMission();
+    const { guest, backendUser, session } = useAuth();
     const fileInputRef = useRef(null);
     
     const [imageSource, setImageSource] = useState("https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?w=900");
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [analysisData, setAnalysisData] = useState(null);
     const [show3d, setShow3d] = useState(false);
+    const [authErrorNotice, setAuthErrorNotice] = useState("");
+
+    const token = getAuthToken();
+    const isGuestSession = (guest || isGuestToken(token)) && !backendUser && !session;
     
     // Default stats before analysis
     const defaultStats = {
@@ -78,7 +85,7 @@ export default function ImageAnalysis() {
 
     const fetchHistory = async () => {
         try {
-            const res = await fetch("/api/analysis-history");
+            const res = await authFetch("/api/analysis-history");
             if (!res.ok) return;
             const contentType = res.headers.get("content-type") || "";
             if (!contentType.includes("application/json")) return;
@@ -95,7 +102,7 @@ export default function ImageAnalysis() {
     
     const handleCaptureESP = async () => {
         try {
-            const res = await fetch("/capture", { method: "POST" });
+            const res = await authFetch("/capture", { method: "POST" });
             if (!res.ok) {
                 toast.error("ESP Cam capture failed (Server error " + res.status + ").");
                 return;
@@ -119,29 +126,55 @@ export default function ImageAnalysis() {
         }
     };
 
+    const ensureUploadableImage = async (imgSrc) => {
+        if (!imgSrc || imgSrc.includes("base64,")) return imgSrc;
+        try {
+            const imgRes = await fetch(imgSrc);
+            if (!imgRes.ok) return imgSrc;
+            const blob = await imgRes.blob();
+            return await new Promise((resolve) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : imgSrc);
+                reader.onerror = () => resolve(imgSrc);
+                reader.readAsDataURL(blob);
+            });
+        } catch {
+            return imgSrc;
+        }
+    };
+
     const runAnalysisWithImage = async (imgSrc) => {
+        if (isGuestSession) {
+            const msg = "Guest mode cannot run AI image analysis. Sign in with an Operator account first.";
+            setAuthErrorNotice(msg);
+            toast.warning(msg, { title: "Operator Login Required" });
+            return;
+        }
+        setAuthErrorNotice("");
         setIsAnalyzing(true);
         try {
-            const res = await fetch("/api/analyze-image", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ image: imgSrc, missionName, inspectionArea })
-            });
+            const preparedImage = await ensureUploadableImage(imgSrc);
+            const res = await analyzeImage({ image: preparedImage, missionName, inspectionArea });
             if (!res.ok) {
-                toast.error("Analysis failed with HTTP " + res.status);
+                if (res.status === 401 || res.status === 403) {
+                    const reason = res.message || "Your operator session expired or is missing.";
+                    const msg = `${reason} Please sign in again with an Operator account to run AI analysis.`;
+                    setAuthErrorNotice(msg);
+                    toast.error(msg, { title: `HTTP ${res.status} Unauthorized` });
+                    return;
+                }
+                toast.error(res.message || ("Analysis failed with HTTP " + res.status));
                 return;
             }
-            const contentType = res.headers.get("content-type") || "";
-            if (!contentType.includes("application/json")) {
+            if (!res.contentType.includes("application/json")) {
                 toast.error("Server returned non-JSON response.");
                 return;
             }
-            const text = await res.text();
-            if (!text || text.trim().startsWith("<")) {
+            if (res.isHtml) {
                 toast.error("Server returned HTML response.");
                 return;
             }
-            const data = JSON.parse(text);
+            const data = res.data || {};
             
             if (data.success && data.data) {
                 setAnalysisData({
@@ -191,6 +224,40 @@ return (
                 <p>
                     Underwater Image Inspection & Artificial Intelligence Analysis
                 </p>
+                {(isGuestSession || authErrorNotice) && (
+                    <div style={{
+                        marginTop: '14px',
+                        padding: '12px 16px',
+                        borderRadius: '12px',
+                        background: 'rgba(255, 183, 3, 0.12)',
+                        border: '1px solid rgba(255, 183, 3, 0.45)',
+                        color: '#ffe082',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        flexWrap: 'wrap'
+                    }}>
+                        <span>
+                            {authErrorNotice || "Guest Mode active: Sign in with an Operator account to run AI analysis and save inspection reports."}
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => navigate("/login")}
+                            style={{
+                                background: 'linear-gradient(135deg, #22d3ee, #0a6b78)',
+                                color: '#fff',
+                                border: 'none',
+                                borderRadius: '8px',
+                                padding: '8px 14px',
+                                fontWeight: 700,
+                                cursor: 'pointer'
+                            }}
+                        >
+                            Sign In as Operator →
+                        </button>
+                    </div>
+                )}
                 <div style={{display: 'flex', gap: '15px', marginTop: '20px'}}>
                     <button className="start-mission" style={{width: 'auto', padding: '10px 20px'}} onClick={handleCaptureESP}>
                         📸 Capture ESP Cam

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
+import { AUTH_EXPIRED_EVENT } from "../services/api";
 
 const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
@@ -38,12 +39,42 @@ export function AuthProvider({ children }) {
     useEffect(() => {
         let active = true;
 
+        const clearExpiredBackendAuth = () => {
+            localStorage.removeItem(TOKEN_KEY);
+            localStorage.removeItem(USER_KEY);
+            if (active) setBackendUser(null);
+        };
+
+        window.addEventListener(AUTH_EXPIRED_EVENT, clearExpiredBackendAuth);
+
+        const exchangeSupabaseSession = async (supaSession) => {
+            if (!supaSession?.access_token) return;
+            const existingToken = localStorage.getItem(TOKEN_KEY);
+            if (existingToken && !existingToken.startsWith("guest-")) return;
+            try {
+                const res = await fetch("/api/auth/supabase-session", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    credentials: "include",
+                    body: JSON.stringify({ accessToken: supaSession.access_token }),
+                });
+                if (!active || !res.ok) return;
+                const data = await res.json();
+                if (data?.success && data?.token && data?.user) {
+                    completeBackendAuth(data.user, data.token);
+                }
+            } catch {
+                // Backend session exchange optional if offline
+            }
+        };
+
         const verifyBackendToken = async () => {
             try {
                 const token = localStorage.getItem(TOKEN_KEY);
                 if (!token || token.startsWith("guest-")) return;
                 const res = await fetch("/api/auth/me", {
                     headers: { Authorization: `Bearer ${token}` },
+                    credentials: "include",
                 });
                 if (!active) return;
                 if (res.ok) {
@@ -55,9 +86,7 @@ export function AuthProvider({ children }) {
                     }
                 }
                 if (res.status === 401 || res.status === 403) {
-                    localStorage.removeItem(TOKEN_KEY);
-                    localStorage.removeItem(USER_KEY);
-                    setBackendUser(null);
+                    clearExpiredBackendAuth();
                 }
             } catch {
                 // Keep cached backendUser if offline
@@ -70,11 +99,15 @@ export function AuthProvider({ children }) {
             setLoading(false);
             return () => {
                 active = false;
+                window.removeEventListener(AUTH_EXPIRED_EVENT, clearExpiredBackendAuth);
             };
         }
         supabase.auth.getSession().then(({ data }) => {
             if (!active) return;
             setSession(data.session);
+            if (data.session) {
+                exchangeSupabaseSession(data.session);
+            }
             setLoading(false);
         });
         const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
@@ -85,10 +118,12 @@ export function AuthProvider({ children }) {
                     localStorage.removeItem(TOKEN_KEY);
                 }
                 setGuest(false);
+                exchangeSupabaseSession(s);
             }
         });
         return () => {
             active = false;
+            window.removeEventListener(AUTH_EXPIRED_EVENT, clearExpiredBackendAuth);
             sub.subscription.unsubscribe();
         };
     }, []);
@@ -121,7 +156,7 @@ export function AuthProvider({ children }) {
             }
         }
         try {
-            await fetch("/api/auth/logout", { method: "POST" });
+            await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
         } catch {
             // ignore network error on logout
         }
