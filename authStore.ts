@@ -681,13 +681,6 @@ export class SupabaseRpcAuthStore implements AuthStoreAdapter {
         "BACKEND_AUTH_UNCONFIGURED"
       );
     }
-    if (errCode === "SUPABASE_UNREACHABLE" || status === 503) {
-      throw new AuthError(
-        "Backend database is currently unreachable.",
-        503,
-        "BACKEND_AUTH_UNCONFIGURED"
-      );
-    }
     if (errCode === "42501" && /Unauthorized backend request/i.test(errMsg)) {
       throw new AuthError(
         "Backend database authorization secret is not configured.",

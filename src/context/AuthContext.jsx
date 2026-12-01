@@ -93,7 +93,7 @@ export function AuthProvider({ children }) {
             }
         };
 
-        verifyBackendToken();
+        const backendVerifyPromise = verifyBackendToken();
 
         if (!supabase) {
             setLoading(false);
@@ -103,14 +103,20 @@ export function AuthProvider({ children }) {
             };
         }
         supabase.auth.getSession().then(async ({ data }) => {
+            await backendVerifyPromise;
             if (!active) return;
             setSession(data.session);
             if (data.session) {
+                if (readGuest()) {
+                    localStorage.removeItem(TOKEN_KEY);
+                }
+                setGuest(false);
                 await exchangeSupabaseSession(data.session);
             }
             if (active) setLoading(false);
         });
         const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
+            if (!active) return;
             setSession(s);
             if (s) {
                 // A real Supabase session supersedes a guest session.

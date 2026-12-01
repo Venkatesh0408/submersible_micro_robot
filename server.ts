@@ -23,13 +23,17 @@ dotenv.config();
 
 export const hardwareAdapter = new HardwareAdapter();
 
+function isCloudRuntime(): boolean {
+  return Boolean(hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL);
+}
+
 /**
  * Strict loopback guard for physical hardware-control endpoints.
  * Inspects the raw TCP socket remoteAddress (ignoring X-Forwarded-For / req.ip)
  * and never bypasses in development or for arbitrary LAN peers.
  */
 export function isLocalRequest(req: express.Request): boolean {
-  if (hardwareAdapter.config.isCloudEnvironment) return false;
+  if (isCloudRuntime()) return false;
   const remoteAddr = (req.socket?.remoteAddress || "").trim();
   return (
     remoteAddr === "127.0.0.1" ||
@@ -119,6 +123,24 @@ export interface AuthenticatedRequest extends express.Request {
   user?: AuthenticatedUser;
 }
 
+function extractRequestToken(req: express.Request): {
+  headerToken: string | null;
+  cookieToken: string | null;
+  token: string | null;
+} {
+  const authHeader = req.headers["authorization"];
+  const headerToken =
+    typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : null;
+  const cookieToken = typeof req.cookies?.token === "string" ? req.cookies.token : null;
+  return {
+    headerToken,
+    cookieToken,
+    token: headerToken || cookieToken,
+  };
+}
+
 /**
  * Validates JWT session from Authorization header or HttpOnly cookie.
  */
@@ -127,10 +149,7 @@ export function authenticateToken(
   res: express.Response,
   next: express.NextFunction
 ) {
-  const authHeader = req.headers["authorization"];
-  const headerToken = authHeader && authHeader.startsWith("Bearer ") ? authHeader.split(" ")[1] : null;
-  const cookieToken = req.cookies?.token;
-  const token = headerToken || cookieToken;
+  const { headerToken, cookieToken, token } = extractRequestToken(req);
 
   if (!token) {
     return res.status(401).json({ success: false, message: "Authentication required" });
@@ -846,12 +865,8 @@ app.get("/api/settings", (req, res) => {
   res.json({ success: true, settings });
 });
 
-function isCloudRuntime(): boolean {
-  return Boolean(hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL);
-}
-
 // Camera image capture API
-app.post("/capture", async (req, res) => {
+app.post("/capture", requireOperatorOrAdmin, async (req, res) => {
   if (hardwareAdapter.mode === "REAL") {
     const targetUrl =
       hardwareAdapter.camera.status.targetUrl ||
@@ -1085,7 +1100,7 @@ function getCameraRelayStatus() {
     frameAgeMs: ageMs,
     fps: Math.round(measuredFps * 10) / 10,
     frameBytes: latestRelayFrame?.length || 0,
-    isCloudEnvironment: hardwareAdapter.config.isCloudEnvironment,
+    isCloudEnvironment: isCloudRuntime(),
     message: latestRelayFrame && ageMs !== null && ageMs <= CAMERA_RELAY_STALE_MS
       ? "Live camera relay is receiving verified JPEG frames."
       : "Waiting for the laptop camera gateway to send frames.",
@@ -1143,7 +1158,7 @@ function handleCameraRelayStream(_req: express.Request, res: express.Response) {
 
 // Ping/Test ESP32-CAM Camera connection over WiFi
 const handleCamPing = async (_req: express.Request, res: express.Response) => {
-  if (hardwareAdapter.config.isCloudEnvironment) return res.json(getCameraRelayStatus());
+  if (isCloudRuntime()) return res.json(getCameraRelayStatus());
   const targetUrl = hardwareAdapter.camera.getDefaultStreamUrl();
   const status = await hardwareAdapter.camera.pingCamera(targetUrl);
   if (!res.headersSent) {
@@ -1165,7 +1180,7 @@ app.get("/api/rpi-ping", handleCamPing);
 // Proxy ESP32-CAM MJPEG camera stream to avoid browser CORS/Mixed-Content issues.
 // Exclusively targets the backend-configured stream target to prevent arbitrary proxying.
 const handleCamProxy = (req: express.Request, res: express.Response) => {
-  if (hardwareAdapter.config.isCloudEnvironment) return handleCameraRelayStream(req, res);
+  if (isCloudRuntime()) return handleCameraRelayStream(req, res);
   const targetUrl = hardwareAdapter.camera.getDefaultStreamUrl();
   hardwareAdapter.camera.proxyStream(targetUrl, req, res);
 };
@@ -1213,9 +1228,9 @@ const handleCamSnapshot = async (req: express.Request, res: express.Response) =>
   }
 };
 
-app.post("/api/esp-snapshot", handleCamSnapshot);
-app.post("/api/rpi-snapshot", handleCamSnapshot);
-app.post("/api/camera/snapshot", handleCamSnapshot);
+app.post("/api/esp-snapshot", requireOperatorOrAdmin, handleCamSnapshot);
+app.post("/api/rpi-snapshot", requireOperatorOrAdmin, handleCamSnapshot);
+app.post("/api/camera/snapshot", requireOperatorOrAdmin, handleCamSnapshot);
 
 // Camera Configuration & Status APIs (Authoritative Backend State)
 // Sanitized so the camera's private IP and raw stream/capture URLs are NEVER returned to frontend clients.
@@ -1272,7 +1287,7 @@ app.post("/api/camera/config", requireAdmin, (req, res) => {
 });
 
 app.get("/api/camera/status", async (req, res) => {
-  if (hardwareAdapter.config.isCloudEnvironment) {
+  if (isCloudRuntime()) {
     const relayStatus = getCameraRelayStatus();
     return res.json({
       success: true,
@@ -1287,7 +1302,7 @@ app.get("/api/camera/status", async (req, res) => {
   }
   const quick = req.query.quick === "true";
   let status = hardwareAdapter.camera.status;
-  if (!quick && !status.online && !hardwareAdapter.config.isCloudEnvironment) {
+  if (!quick && !status.online && !isCloudRuntime()) {
     status = await hardwareAdapter.camera.checkConnection();
   }
   res.json({
@@ -1461,12 +1476,35 @@ async function testEspCamConnection(opts: {
 
         const chunks: Buffer[] = [];
         let totalBytes = 0;
+        let abortedOversize = false;
 
         res.on("data", (chunk: Buffer) => {
           totalBytes += chunk.length;
-          chunks.push(chunk);
           if (totalBytes > 2 * 1024 * 1024) {
+            abortedOversize = true;
             req.destroy();
+            return finish({
+              success: false,
+              status: "Disconnected",
+              message: "Camera response exceeded maximum payload limit.",
+            });
+          }
+          chunks.push(chunk);
+        });
+
+        res.on("close", () => {
+          if (abortedOversize) {
+            finish({
+              success: false,
+              status: "Disconnected",
+              message: "Camera response exceeded maximum payload limit.",
+            });
+          } else {
+            finish({
+              success: false,
+              status: "Disconnected",
+              message: "Camera stream connection closed before completing frame capture.",
+            });
           }
         });
 
@@ -1909,17 +1947,20 @@ app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
       return res.status(400).json({ success: false, message: "No image provided" });
     }
 
-    // Extract base64 part if it's a data URL
-    let base64Data = image;
+    // Extract and validate base64 payload before calling Gemini
+    let base64Data = image.trim();
     let mimeType = "image/jpeg";
-    
-    if (image.includes("base64,")) {
-      const parts = image.split("base64,");
-      mimeType = parts[0].split(":")[1].split(";")[0];
-      base64Data = parts[1];
-    } else if (image.startsWith("http")) {
-       // if it is a url, for now just reject or we could fetch it.
-       return res.status(400).json({ success: false, message: "Please provide a base64 encoded image." });
+    const dataUrlMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(base64Data);
+    if (dataUrlMatch) {
+      mimeType = dataUrlMatch[1];
+      base64Data = dataUrlMatch[2].replace(/\s+/g, "");
+    } else if (
+      base64Data.includes("base64,") ||
+      base64Data.startsWith("data:") ||
+      base64Data.startsWith("http") ||
+      base64Data.startsWith("/")
+    ) {
+      return res.status(400).json({ success: false, message: "Please provide a valid base64 encoded image." });
     }
 
     const response = await getAI().models.generateContent({
@@ -2545,8 +2586,8 @@ app.post("/api/auth/supabase-session", loginLimiter, async (req, res) => {
 });
 
 app.get("/api/auth/me", (req, res) => {
-    const token = req.cookies?.token || req.headers["authorization"]?.split(" ")[1];
-    if (!token) {
+    const { token } = extractRequestToken(req);
+    if (!token || token.startsWith("guest-")) {
         return res.status(401).json({ success: false, message: "Unauthorized" });
     }
     try {
@@ -2577,8 +2618,7 @@ app.post("/api/auth/logout", (_req, res) => {
 app.get("/api/auth/status", (req: AuthenticatedRequest, res) => {
     const store = getAuthStore() as any;
     // Check if user is an authenticated admin
-    const authHeader = req.headers["authorization"];
-    const token = (authHeader && authHeader.startsWith("Bearer ") ? authHeader.split(" ")[1] : null) || req.cookies?.token;
+    const { token } = extractRequestToken(req);
     let isAdmin = false;
     if (token && typeof token === "string" && !token.startsWith("guest-")) {
         try {

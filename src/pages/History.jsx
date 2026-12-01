@@ -139,18 +139,23 @@ export default function History() {
                         tone: 'danger',
                     });
                     if(ok) {
-                        const delRes = await deleteAnalysisHistory(selectedItem.id);
-                        if (!delRes.ok) {
-                            let msg = `Failed to delete record (HTTP ${delRes.status})`;
-                            try {
-                                const errJson = await delRes.json();
-                                if (errJson?.message) msg = errJson.message;
-                            } catch {}
-                            toast.error(msg);
-                            return;
+                        try {
+                            const delRes = await deleteAnalysisHistory(selectedItem.id);
+                            if (!delRes.ok) {
+                                let msg = `Failed to delete record (HTTP ${delRes.status})`;
+                                try {
+                                    const errJson = await delRes.json();
+                                    if (errJson?.message) msg = errJson.message;
+                                } catch {}
+                                toast.error(msg);
+                                return;
+                            }
+                            setSelectedItem(null);
+                            fetchHistory();
+                        } catch (err) {
+                            console.error("Delete history error:", err);
+                            toast.error("Failed to delete record due to network error.");
                         }
-                        setSelectedItem(null);
-                        fetchHistory();
                     }
                 }}
                 style={{ background: '#ff1744', color: 'white', border: 'none', padding: '8px 15px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer' }}

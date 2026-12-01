@@ -152,14 +152,15 @@ export default function MissionReportColumn() {
   const handleCaptureEspCam = async () => {
     try {
       const res = await authFetch("/api/esp-snapshot", { method: "POST" });
-      const data = await res.json();
-      const capturedUrl = data.image || data.file?.url;
-      if (res.ok && data.success && capturedUrl) {
+      const contentType = res.headers.get("content-type") || "";
+      const data = contentType.includes("application/json") ? await res.json() : null;
+      const capturedUrl = data?.image || data?.file?.url;
+      if (res.ok && data?.success && capturedUrl) {
         setImage(capturedUrl);
         toast.success("Captured live frame from ESP32-CAM.");
       } else {
         setImage("https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?w=800");
-        toast.warning(data?.message || "Camera offline — loaded sample inspection frame.");
+        toast.warning(data?.message || `Camera offline (HTTP ${res.status}) — loaded sample inspection frame.`);
       }
     } catch (e) {
       console.error("ESP Capture error:", e);

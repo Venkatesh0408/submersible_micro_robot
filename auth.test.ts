@@ -187,6 +187,19 @@ async function runTests() {
     assert.equal(meData.user.username, "pilot_alpha");
     assert.equal(meData.user.phone, "+91 98765 43210");
 
+    // Verify Bearer Authorization takes precedence over a stale/invalid cookie on /api/auth/me
+    const meBearerOverStaleCookieRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${loginOkData.token}`,
+        Cookie: "token=expired-or-invalid-cookie-token",
+      },
+    });
+    assert.equal(
+      meBearerOverStaleCookieRes.status,
+      200,
+      "Expected valid Bearer header to override stale token cookie on /api/auth/me"
+    );
+
     const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, { method: "POST" });
     assert.equal(logoutRes.status, 200);
     console.log("  PASS");
@@ -367,6 +380,23 @@ async function runTests() {
     assert.equal(validJwtAnalyzeRes.status, 400, "Expected valid Bearer JWT to pass auth and reach payload validation (400)");
     const validAnalyzeData = await validJwtAnalyzeRes.json();
     assert.match(validAnalyzeData.message, /base64/i);
+
+    for (const badImg of ["base64,not-a-header", "data:image/jpeg;base64,", "/media/local.jpg"]) {
+      const malformedRes = await fetch(`${baseUrl}/api/analyze-image`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${loginOkData.token}`,
+        },
+        body: JSON.stringify({ image: badImg }),
+      });
+      assert.equal(malformedRes.status, 400, `Expected 400 for malformed image payload: ${badImg}`);
+    }
+
+    const unauthCapRes = await fetch(`${baseUrl}/capture`, { method: "POST" });
+    assert.equal(unauthCapRes.status, 401, "Expected 401 for unauthenticated /capture");
+    const unauthSnapRes = await fetch(`${baseUrl}/api/esp-snapshot`, { method: "POST" });
+    assert.equal(unauthSnapRes.status, 401, "Expected 401 for unauthenticated /api/esp-snapshot");
     console.log("  PASS");
 
     // 10. Supabase access token exchange (/api/auth/supabase-session)

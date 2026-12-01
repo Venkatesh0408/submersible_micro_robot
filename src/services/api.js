@@ -26,7 +26,13 @@ export function getAuthHeaders(extraHeaders = {}) {
 }
 
 function notifyIfSessionExpired(resStatus, sentToken) {
-    if (resStatus === 401 && sentToken && !isGuestToken(sentToken) && typeof window !== "undefined") {
+    if (
+        resStatus === 401 &&
+        sentToken &&
+        !isGuestToken(sentToken) &&
+        getAuthToken() === sentToken &&
+        typeof window !== "undefined"
+    ) {
         window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
     }
 }
