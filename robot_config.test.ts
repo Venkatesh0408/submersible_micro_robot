@@ -443,6 +443,55 @@ async function main() {
       }
     });
 
+    await runTest("Cloud relay frame powers /capture and /api/esp-snapshot in cloud mode", async () => {
+      const prevRender = process.env.RENDER;
+      process.env.RENDER = "true";
+      let savedSnapPath: string | null = null;
+      try {
+        const relayRes = await fetch(`${baseUrl}/api/camera/relay/frame`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            Authorization: `Bearer ${token1}`,
+          },
+          body: validJpeg,
+        });
+        assert.equal(relayRes.status, 202);
+
+        const capRes = await fetch(`${baseUrl}/capture`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token1}` },
+        });
+        assert.equal(capRes.status, 200);
+        const capData = await capRes.json();
+        assert.equal(capData.success, true);
+        assert.equal(capData.hardwareMode, "CLOUD_RELAY");
+        assert.equal(capData.image, "data:image/jpeg;base64," + validJpeg.toString("base64"));
+
+        const testSnapName = `test-relay-snap-${Date.now()}.jpg`;
+        const snapRes = await fetch(`${baseUrl}/api/esp-snapshot`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token1}`,
+          },
+          body: JSON.stringify({ filename: testSnapName }),
+        });
+        assert.equal(snapRes.status, 200);
+        const snapData = await snapRes.json();
+        assert.equal(snapData.success, true);
+        assert.equal(snapData.file?.url, `/media/${testSnapName}`);
+        savedSnapPath = path.join(process.cwd(), "public", "media", testSnapName);
+        assert.ok(fs.existsSync(savedSnapPath), "Expected relay snapshot file on disk");
+      } finally {
+        if (savedSnapPath && fs.existsSync(savedSnapPath)) {
+          fs.unlinkSync(savedSnapPath);
+        }
+        if (prevRender === undefined) delete process.env.RENDER;
+        else process.env.RENDER = prevRender;
+      }
+    });
+
     console.log("\n==========================================================");
     console.log(`ROBOT CONFIG TEST SUMMARY: ${passed} PASSED, ${failed} FAILED`);
     console.log("==========================================================");

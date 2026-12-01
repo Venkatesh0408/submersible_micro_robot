@@ -294,8 +294,8 @@ export default function CameraPanel() {
   // Copy the signed-in operator token for the laptop gateway. Never log or display the token.
   const handleCopyGatewayToken = async () => {
     const token = localStorage.getItem("token");
-    if (!token) {
-      setStatusNotice("No active login token found. Sign in again first.");
+    if (!token || token.startsWith("guest-")) {
+      setStatusNotice("Operator login required: Sign in with your operator account before copying a gateway token.");
       return;
     }
     try {

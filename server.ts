@@ -846,6 +846,10 @@ app.get("/api/settings", (req, res) => {
   res.json({ success: true, settings });
 });
 
+function isCloudRuntime(): boolean {
+  return Boolean(hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL);
+}
+
 // Camera image capture API
 app.post("/capture", async (req, res) => {
   if (hardwareAdapter.mode === "REAL") {
@@ -872,6 +876,17 @@ app.post("/capture", async (req, res) => {
       hardwareMode: "REAL",
       image: snap.file.url,
       file: snap.file,
+      mission: robotState.mission_name,
+      status: robotState.status
+    });
+  }
+
+  if (isCloudRuntime() && latestRelayFrame && latestRelayFrameAtMs && Date.now() - latestRelayFrameAtMs <= CAMERA_RELAY_STALE_MS) {
+    return res.json({
+      success: true,
+      simulated: false,
+      hardwareMode: "CLOUD_RELAY",
+      image: "data:image/jpeg;base64," + latestRelayFrame.toString("base64"),
       mission: robotState.mission_name,
       status: robotState.status
     });
@@ -1163,7 +1178,7 @@ app.get("/api/camera/stream", handleCamProxy);
 // Exclusively resolves backend-configured capture URL.
 const handleCamSnapshot = async (req: express.Request, res: express.Response) => {
   const { filename } = req.body || {};
-  if (hardwareAdapter.config.isCloudEnvironment) {
+  if (isCloudRuntime()) {
     if (!latestRelayFrame || Date.now() - latestRelayFrameAtMs > CAMERA_RELAY_STALE_MS) {
       return res.status(503).json({ success: false, simulated: false, message: "Camera relay is offline. Start the laptop gateway before capturing." });
     }
@@ -1390,7 +1405,7 @@ async function testEspCamConnection(opts: {
   }
 
   // Cloud deployment check: Render cloud cannot connect to RFC1918 private LAN IP
-  if (hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL) {
+  if (isCloudRuntime()) {
     return {
       success: false,
       status: "Disconnected",

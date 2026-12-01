@@ -102,13 +102,13 @@ export function AuthProvider({ children }) {
                 window.removeEventListener(AUTH_EXPIRED_EVENT, clearExpiredBackendAuth);
             };
         }
-        supabase.auth.getSession().then(({ data }) => {
+        supabase.auth.getSession().then(async ({ data }) => {
             if (!active) return;
             setSession(data.session);
             if (data.session) {
-                exchangeSupabaseSession(data.session);
+                await exchangeSupabaseSession(data.session);
             }
-            setLoading(false);
+            if (active) setLoading(false);
         });
         const { data: sub } = supabase.auth.onAuthStateChange((_event, s) => {
             setSession(s);
