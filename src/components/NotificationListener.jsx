@@ -42,7 +42,7 @@ export default function NotificationListener() {
                     if ("Notification" in window && Notification.permission === "granted") {
                         new Notification(data.title, {
                             body: data.body,
-                            icon: "/icon.png" // Fallback icon
+                            icon: "/favicon.svg"
                         });
                     } else {
                         // In-app toast if OS notification permission isn't granted

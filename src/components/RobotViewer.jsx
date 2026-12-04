@@ -188,15 +188,18 @@ export default function RobotViewer({ onVideoStateChange }) {
     const [isFading, setIsFading] = useState(false);
     const videoRef = useRef(null);
     const stageRef = useRef(null);
+    const fadeTimerRef = useRef(null);
+    const rewatchTimerRef = useRef(null);
 
     useEffect(() => {
         onVideoStateChange?.(isVideoActive);
     }, [isVideoActive, onVideoStateChange]);
 
-    // Auto-transition into 3D Orbit when assembly video completes
+    // Auto-transition into 3D Orbit when assembly video completes or cannot play
     const handleVideoEnded = useCallback(() => {
+        if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current);
         setIsFading(true);
-        setTimeout(() => {
+        fadeTimerRef.current = setTimeout(() => {
             setIsVideoActive(false);
             setIsFading(false);
         }, 800);
@@ -204,11 +207,13 @@ export default function RobotViewer({ onVideoStateChange }) {
 
     // Rewatch assembly video from the start
     const handleRewatch = useCallback(() => {
+        if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current);
+        if (rewatchTimerRef.current) clearTimeout(rewatchTimerRef.current);
         setExploded(false);
         setIsAutoAnimating(false);
         setIsVideoActive(true);
         setIsFading(false);
-        setTimeout(() => {
+        rewatchTimerRef.current = setTimeout(() => {
             if (videoRef.current) {
                 videoRef.current.currentTime = 0;
                 videoRef.current.play().catch(() => {});
@@ -265,6 +270,8 @@ export default function RobotViewer({ onVideoStateChange }) {
 
     useEffect(() => () => {
         clearTimeout(idleTimer.current);
+        if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current);
+        if (rewatchTimerRef.current) clearTimeout(rewatchTimerRef.current);
         useGLTF.clear([ASSEMBLED_URL, EXPLODED_URL]);
     }, []);
 
@@ -305,6 +312,7 @@ export default function RobotViewer({ onVideoStateChange }) {
                             autoPlay
                             muted
                             onEnded={handleVideoEnded}
+                            onError={handleVideoEnded}
                             className="rv-video-element"
                         />
                     </div>

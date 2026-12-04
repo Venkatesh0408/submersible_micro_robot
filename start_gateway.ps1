@@ -1,4 +1,4 @@
-# VSTY Camera Gateway Launcher for Windows PowerShell
+# VSTY Camera Gateway Launcher for Windows PowerShell 5.1+
 param(
     [string]$CameraIP = "192.168.43.166",
     [string]$Token = $env:VSTY_AUTH_TOKEN
@@ -15,24 +15,35 @@ Write-Host "==========================================================" -Foregro
 $wifiSSID = (netsh wlan show interfaces | Select-String "^\s*SSID\s*:\s*(.+)" | ForEach-Object { $_.Matches.Groups[1].Value.Trim() } | Select-Object -First 1)
 $localIP = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } | Select-Object -ExpandProperty IPAddress -First 1)
 
+$wifiDisplay = if ($wifiSSID) { $wifiSSID } else { "Unknown" }
+$ipDisplay = if ($localIP) { $localIP } else { "Unknown" }
+
 Write-Host "Laptop Wi-Fi SSID : " -NoNewline
-Write-Host ($wifiSSID ? $wifiSSID : "Unknown") -ForegroundColor Green
+Write-Host $wifiDisplay -ForegroundColor Green
 Write-Host "Laptop IPv4       : " -NoNewline
-Write-Host ($localIP ? $localIP : "Unknown") -ForegroundColor Green
-Write-Host "Target Camera IP  : " -NoNewline
+Write-Host $ipDisplay -ForegroundColor Green
+Write-Host "Target Camera     : " -NoNewline
 Write-Host $CameraIP -ForegroundColor Green
 Write-Host ""
 
-# 2. Check subnet alignment
-$camPrefix = ($CameraIP -split '\.')[0..2] -join '.'
-$localPrefix = ($localIP -split '\.')[0..2] -join '.'
-if ($camPrefix -ne $localPrefix -and $CameraIP -notlike "192.168.4.*") {
-    Write-Host "[!] NETWORK MISMATCH DETECTED!" -ForegroundColor Red
-    Write-Host "    Your laptop is connected to: '$wifiSSID' ($localIP)" -ForegroundColor Yellow
-    Write-Host "    The camera is set to       : $CameraIP" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "    -> Ensure both your laptop and ESP32 are connected to the same Wi-Fi / hotspot." -ForegroundColor Cyan
-    Write-Host ""
+# 2. Extract clean camera host from IP, host:port, or full URL and check subnet alignment
+$camHost = $CameraIP -replace '^https?://', ''
+$camHost = ($camHost -split '/')[0]
+$camHost = ($camHost -split ':')[0]
+
+$camParts = $camHost -split '\.'
+$localParts = $ipDisplay -split '\.'
+if ($camParts.Count -eq 4 -and $localParts.Count -eq 4) {
+    $camPrefix = ($camParts[0..2]) -join '.'
+    $localPrefix = ($localParts[0..2]) -join '.'
+    if ($camPrefix -ne $localPrefix -and $camHost -notlike "192.168.4.*") {
+        Write-Host "[!] NETWORK MISMATCH DETECTED!" -ForegroundColor Red
+        Write-Host "    Your laptop is connected to: '$wifiDisplay' ($ipDisplay)" -ForegroundColor Yellow
+        Write-Host "    The camera host is set to  : $camHost" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "    -> Ensure both your laptop and ESP32/phone are connected to the same Wi-Fi / hotspot." -ForegroundColor Cyan
+        Write-Host ""
+    }
 }
 
 # 3. Ensure Token is provided

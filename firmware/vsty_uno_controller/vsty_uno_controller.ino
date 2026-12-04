@@ -20,7 +20,9 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <Servo.h>
+#include <avr/pgmspace.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -197,14 +199,20 @@ static int16_t readTurbidityRawAdc() {
   return (int16_t)(sum >> 2);
 }
 
+static void serialPrintfP(const char *fmtP, ...) {
+  char out[192];
+  va_list args;
+  va_start(args, fmtP);
+  vsnprintf_P(out, sizeof(out), fmtP, args);
+  va_end(args);
+  Serial.print(out);
+}
+
 static void sendTelemetryFrame() {
   updateImuReadings();
   int16_t turbAdc = readTurbidityRawAdc();
-  char out[192];
-  snprintf(
-    out,
-    sizeof(out),
-    "VSTY/1 TELEM uptime_ms=%lu armed=%d estop=%d turb_raw=%d imu_ok=%d who_am_i=0x%02x ax=%d ay=%d az=%d gx=%d gy=%d gz=%d roll=%d pitch=%d m1=%d s1=%d\n",
+  serialPrintfP(
+    PSTR("VSTY/1 TELEM uptime_ms=%lu armed=%d estop=%d turb_raw=%d imu_ok=%d who_am_i=0x%02x ax=%d ay=%d az=%d gx=%d gy=%d gz=%d roll=%d pitch=%d m1=%d s1=%d\n"),
     millis(),
     isArmed ? 1 : 0,
     isEstop ? 1 : 0,
@@ -222,14 +230,13 @@ static void sendTelemetryFrame() {
     currentMotor1Pwm,
     currentServo1Deg
   );
-  Serial.print(out);
 }
 
 // ---------------- COMMAND PARSER ----------------
-static bool extractKeyInt(const char *line, const char *key, long *outVal) {
-  const char *p = strstr(line, key);
+static bool extractKeyIntP(const char *line, const char *keyP, long *outVal) {
+  const char *p = strstr_P(line, keyP);
   if (!p) return false;
-  p += strlen(key);
+  p += strlen_P(keyP);
   char *endPtr = NULL;
   long v = strtol(p, &endPtr, 10);
   if (endPtr == p) return false;
@@ -238,160 +245,122 @@ static bool extractKeyInt(const char *line, const char *key, long *outVal) {
 }
 
 static void handleCommandLine(char *line) {
-  if (strncmp(line, "VSTY/1 ", 7) != 0) {
-    Serial.print("VSTY/1 ERR seq=-1 cmd=UNKNOWN code=BAD_PROTOCOL msg=Expected_VSTY/1\n");
+  if (strncmp_P(line, PSTR("VSTY/1 "), 7) != 0) {
+    Serial.print(F("VSTY/1 ERR seq=-1 cmd=UNKNOWN code=BAD_PROTOCOL msg=Expected_VSTY/1\n"));
     return;
   }
 
   long seq = -1;
-  if (!extractKeyInt(line, "seq=", &seq) || seq < 0) {
-    Serial.print("VSTY/1 ERR seq=-1 cmd=UNKNOWN code=MISSING_SEQ msg=Missing_seq\n");
+  if (!extractKeyIntP(line, PSTR("seq="), &seq) || seq < 0) {
+    Serial.print(F("VSTY/1 ERR seq=-1 cmd=UNKNOWN code=MISSING_SEQ msg=Missing_seq\n"));
     return;
   }
 
   lastHostCommMs = millis();
 
-  if (strstr(line, " HELLO") != NULL) {
+  if (strstr_P(line, PSTR(" HELLO")) != NULL) {
     updateImuReadings();
-    char out[140];
-    snprintf(
-      out,
-      sizeof(out),
-      "VSTY/1 ACK seq=%ld cmd=HELLO board=UNO_R3 fw=1.0.0 armed=%d estop=%d imu_ok=%d who_am_i=0x%02x\n",
+    serialPrintfP(
+      PSTR("VSTY/1 ACK seq=%ld cmd=HELLO board=UNO_R3 fw=1.0.0 armed=%d estop=%d imu_ok=%d who_am_i=0x%02x\n"),
       seq,
       isArmed ? 1 : 0,
       isEstop ? 1 : 0,
       imuOk ? 1 : 0,
       imuWhoAmI
     );
-    Serial.print(out);
     sendTelemetryFrame();
     return;
   }
 
-  if (strstr(line, " PING") != NULL) {
-    char out[80];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=PING armed=%d estop=%d\n", seq, isArmed ? 1 : 0, isEstop ? 1 : 0);
-    Serial.print(out);
+  if (strstr_P(line, PSTR(" PING")) != NULL) {
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=PING armed=%d estop=%d\n"), seq, isArmed ? 1 : 0, isEstop ? 1 : 0);
     return;
   }
 
-  if (strstr(line, " TELEM") != NULL) {
-    char out[80];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=TELEM armed=%d estop=%d\n", seq, isArmed ? 1 : 0, isEstop ? 1 : 0);
-    Serial.print(out);
+  if (strstr_P(line, PSTR(" TELEM")) != NULL) {
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=TELEM armed=%d estop=%d\n"), seq, isArmed ? 1 : 0, isEstop ? 1 : 0);
     sendTelemetryFrame();
     return;
   }
 
-  if (strstr(line, " ESTOP") != NULL) {
+  if (strstr_P(line, PSTR(" ESTOP")) != NULL) {
     isEstop = true;
     disarmAndStopAll();
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=ESTOP armed=0 estop=1 m1=0\n", seq);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=ESTOP armed=0 estop=1 m1=0\n"), seq);
     return;
   }
 
-  if (strstr(line, " STOP") != NULL) {
+  if (strstr_P(line, PSTR(" STOP")) != NULL) {
     disarmAndStopAll();
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=STOP armed=0 estop=%d m1=0\n", seq, isEstop ? 1 : 0);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=STOP armed=0 estop=%d m1=0\n"), seq, isEstop ? 1 : 0);
     return;
   }
 
-  if (strstr(line, " CLEAR_ESTOP") != NULL) {
+  if (strstr_P(line, PSTR(" CLEAR_ESTOP")) != NULL) {
     isEstop = false;
     disarmAndStopAll();
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=CLEAR_ESTOP armed=0 estop=0\n", seq);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=CLEAR_ESTOP armed=0 estop=0\n"), seq);
     return;
   }
 
-  if (strstr(line, " DISARM") != NULL) {
+  if (strstr_P(line, PSTR(" DISARM")) != NULL) {
     disarmAndStopAll();
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=DISARM armed=0 estop=%d\n", seq, isEstop ? 1 : 0);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=DISARM armed=0 estop=%d\n"), seq, isEstop ? 1 : 0);
     return;
   }
 
-  if (strstr(line, " ARM") != NULL) {
+  if (strstr_P(line, PSTR(" ARM")) != NULL) {
     if (isEstop) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=ARM code=ESTOP_ACTIVE msg=Clear_ESTOP_before_arming\n", seq);
-      Serial.print(out);
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=ARM code=ESTOP_ACTIVE msg=Clear_ESTOP_before_arming\n"), seq);
       return;
     }
     applyMotor1SafeZero();
     applyServo1Deg(SERVO_NEUTRAL_DEG);
     isArmed = true;
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=ARM armed=1 estop=0\n", seq);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=ARM armed=1 estop=0\n"), seq);
     return;
   }
 
-  if (strstr(line, " MOTOR") != NULL) {
+  if (strstr_P(line, PSTR(" MOTOR")) != NULL) {
     if (isEstop || !isArmed) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=MOTOR code=NOT_ARMED msg=Controller_disarmed_or_in_ESTOP\n", seq);
-      Serial.print(out);
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=MOTOR code=NOT_ARMED msg=Controller_disarmed_or_in_ESTOP\n"), seq);
       return;
     }
     long ch = 0, pwm = 0, durMs = 0;
-    if (!extractKeyInt(line, "ch=", &ch) || !extractKeyInt(line, "pwm=", &pwm) || !extractKeyInt(line, "dur_ms=", &durMs)) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=MOTOR code=BAD_PARAMS msg=Missing_ch_pwm_or_dur_ms\n", seq);
-      Serial.print(out);
+    if (!extractKeyIntP(line, PSTR("ch="), &ch) || !extractKeyIntP(line, PSTR("pwm="), &pwm) || !extractKeyIntP(line, PSTR("dur_ms="), &durMs)) {
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=MOTOR code=BAD_PARAMS msg=Missing_ch_pwm_or_dur_ms\n"), seq);
       return;
     }
     if (ch != 1) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=MOTOR code=UNSUPPORTED_CH msg=Only_ch_1_enabled_in_stage_1\n", seq);
-      Serial.print(out);
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=MOTOR code=UNSUPPORTED_CH msg=Only_ch_1_enabled_in_stage_1\n"), seq);
       return;
     }
     if (durMs < 100 || durMs > 5000) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=MOTOR code=BAD_DURATION msg=Duration_must_be_100_to_5000ms\n", seq);
-      Serial.print(out);
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=MOTOR code=BAD_DURATION msg=Duration_must_be_100_to_5000ms\n"), seq);
       return;
     }
     applyMotor1Pwm((int16_t)pwm);
     motor1StopAtMs = millis() + (unsigned long)durMs;
-    char out[112];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=MOTOR ch=1 pwm=%d dur_ms=%ld armed=1\n", seq, currentMotor1Pwm, durMs);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=MOTOR ch=1 pwm=%d dur_ms=%ld armed=1\n"), seq, currentMotor1Pwm, durMs);
     return;
   }
 
-  if (strstr(line, " SERVO") != NULL) {
+  if (strstr_P(line, PSTR(" SERVO")) != NULL) {
     if (isEstop || !isArmed) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=SERVO code=NOT_ARMED msg=Controller_disarmed_or_in_ESTOP\n", seq);
-      Serial.print(out);
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=SERVO code=NOT_ARMED msg=Controller_disarmed_or_in_ESTOP\n"), seq);
       return;
     }
     long ch = 0, deg = SERVO_NEUTRAL_DEG;
-    if (!extractKeyInt(line, "ch=", &ch) || !extractKeyInt(line, "deg=", &deg) || ch != 1) {
-      char out[96];
-      snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=SERVO code=BAD_PARAMS msg=Invalid_servo_channel_or_deg\n", seq);
-      Serial.print(out);
+    if (!extractKeyIntP(line, PSTR("ch="), &ch) || !extractKeyIntP(line, PSTR("deg="), &deg) || ch != 1) {
+      serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=SERVO code=BAD_PARAMS msg=Invalid_servo_channel_or_deg\n"), seq);
       return;
     }
     applyServo1Deg((int16_t)deg);
-    char out[96];
-    snprintf(out, sizeof(out), "VSTY/1 ACK seq=%ld cmd=SERVO ch=1 deg=%d armed=1\n", seq, currentServo1Deg);
-    Serial.print(out);
+    serialPrintfP(PSTR("VSTY/1 ACK seq=%ld cmd=SERVO ch=1 deg=%d armed=1\n"), seq, currentServo1Deg);
     return;
   }
 
-  char out[96];
-  snprintf(out, sizeof(out), "VSTY/1 ERR seq=%ld cmd=UNKNOWN code=UNKNOWN_CMD msg=Unrecognized_command\n", seq);
-  Serial.print(out);
+  serialPrintfP(PSTR("VSTY/1 ERR seq=%ld cmd=UNKNOWN code=UNKNOWN_CMD msg=Unrecognized_command\n"), seq);
 }
 
 void setup() {
@@ -409,15 +378,11 @@ void setup() {
   lastHostCommMs = millis();
   lastTelemSentMs = millis();
 
-  char bootMsg[112];
-  snprintf(
-    bootMsg,
-    sizeof(bootMsg),
-    "VSTY/1 HELLO board=UNO_R3 fw=1.0.0 imu=0x%02x watchdog_ms=%lu\n",
+  serialPrintfP(
+    PSTR("VSTY/1 HELLO board=UNO_R3 fw=1.0.0 imu=0x%02x watchdog_ms=%lu\n"),
     imuWhoAmI,
     WATCHDOG_TIMEOUT_MS
   );
-  Serial.print(bootMsg);
 }
 
 void loop() {
@@ -429,7 +394,7 @@ void loop() {
     if (c == '\r') continue;
     if (c == '\n') {
       if (rxOverflow) {
-        Serial.print("VSTY/1 ERR seq=-1 cmd=LINE code=LINE_OVERFLOW msg=Input_exceeded_127_bytes\n");
+        Serial.print(F("VSTY/1 ERR seq=-1 cmd=LINE code=LINE_OVERFLOW msg=Input_exceeded_127_bytes\n"));
         rxOverflow = false;
       } else if (rxLen > 0) {
         rxBuf[rxLen] = '\0';
@@ -453,7 +418,7 @@ void loop() {
   // 3. Enforce controller communication watchdog
   if (isArmed && (now - lastHostCommMs > WATCHDOG_TIMEOUT_MS)) {
     disarmAndStopAll();
-    Serial.print("VSTY/1 EVENT type=WATCHDOG_TIMEOUT msg=Propulsion_cut_to_zero\n");
+    Serial.print(F("VSTY/1 EVENT type=WATCHDOG_TIMEOUT msg=Propulsion_cut_to_zero\n"));
   }
 
   // 4. Periodic telemetry frame

@@ -140,12 +140,69 @@ def upload_worker(worker_id, upload_url, token, frame_queue, stats, stop_event):
                     stats["bytes"] += len(frame)
                     stats["recent_sent"] += 1
                     stats["recent_bytes"] += len(frame)
+            elif status == 401:
+                with stats["lock"]:
+                    stats["fatal_code"] = 3
+                    stats["fatal_error"] = "ERROR: Render rejected the login token (HTTP 401). Sign in again and refresh the token."
+                stop_event.set()
+            elif status == 403:
+                with stats["lock"]:
+                    stats["fatal_code"] = 3
+                    stats["fatal_error"] = "ERROR: This login does not have operator/admin access to the camera relay (HTTP 403)."
+                stop_event.set()
+            elif status == 413:
+                with stats["lock"]:
+                    stats["fatal_code"] = 4
+                    stats["fatal_error"] = "ERROR: Frame too large (HTTP 413). Lower resolution or JPEG quality."
+                stop_event.set()
             elif status == 429:
                 time.sleep(0.01)
         except Exception:
             pass
         finally:
             frame_queue.task_done()
+
+
+def relay_frames(stream_iter, frame_interval, frame_queue, stats, stop_event, max_frame_bytes):
+    """Consume MJPEG frames, enqueue latest frame with bounded latency, and print periodic stats."""
+    last_upload = 0.0
+    last_report = time.monotonic()
+
+    for frame in extract_frames(stream_iter, max_frame_bytes):
+        if stop_event.is_set():
+            break
+
+        now = time.monotonic()
+        wait = frame_interval - (now - last_upload)
+        if wait > 0:
+            time.sleep(wait)
+        last_upload = time.monotonic()
+
+        # Enqueue latest frame; drop oldest buffered frame if full to keep latency minimal.
+        try:
+            frame_queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                frame_queue.get_nowait()
+                frame_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                frame_queue.put_nowait(frame)
+            except queue.Full:
+                pass
+
+        if now - last_report >= 1.5:
+            elapsed = now - last_report
+            with stats["lock"]:
+                r_sent = stats["recent_sent"]
+                r_bytes = stats["recent_bytes"]
+                stats["recent_sent"] = 0
+                stats["recent_bytes"] = 0
+            fps_meas = r_sent / elapsed if elapsed > 0 else 0
+            avg_kb = (r_bytes / r_sent / 1024) if r_sent > 0 else 0
+            print(f"Relaying: {fps_meas:4.1f} FPS | avg frame: {avg_kb:5.1f} KB | queue: {frame_queue.qsize()}")
+            last_report = now
 
 
 def main():
@@ -211,6 +268,8 @@ def main():
         "bytes": 0,
         "recent_sent": 0,
         "recent_bytes": 0,
+        "fatal_error": None,
+        "fatal_code": 0,
     }
     stop_event = threading.Event()
 
@@ -229,7 +288,7 @@ def main():
     if session:
         session.headers.update({"Accept": "*/*", "Connection": "keep-alive"})
 
-    while True:
+    while not stop_event.is_set():
         try:
             print("Connecting to camera stream: " + args.camera_url + " ...")
             if HAVE_REQUESTS:
@@ -239,83 +298,28 @@ def main():
                     if "multipart" not in content_type.lower() and "image" not in content_type.lower():
                         raise RuntimeError("Unexpected camera content type: " + content_type)
                     print("Camera connected! Streaming at high FPS to Render...")
-
-                    last_upload = 0.0
-                    last_report = time.monotonic()
-                    stream_iter = camera.iter_content(chunk_size=8192)
-
-                    for frame in extract_frames(stream_iter, args.max_frame_bytes):
-                        now = time.monotonic()
-                        wait = frame_interval - (now - last_upload)
-                        if wait > 0:
-                            time.sleep(wait)
-                        last_upload = time.monotonic()
-
-                        # Put frame into queue; if queue is full, discard oldest frame to eliminate latency
-                        try:
-                            frame_queue.put_nowait(frame)
-                        except queue.Full:
-                            try:
-                                frame_queue.get_nowait()
-                                frame_queue.task_done()
-                            except queue.Empty:
-                                pass
-                            try:
-                                frame_queue.put_nowait(frame)
-                            except queue.Full:
-                                pass
-
-                        # Stats reporter (every 1.5 seconds)
-                        if now - last_report >= 1.5:
-                            elapsed = now - last_report
-                            with stats["lock"]:
-                                r_sent = stats["recent_sent"]
-                                r_bytes = stats["recent_bytes"]
-                                stats["recent_sent"] = 0
-                                stats["recent_bytes"] = 0
-                            fps_meas = r_sent / elapsed if elapsed > 0 else 0
-                            avg_kb = (r_bytes / r_sent / 1024) if r_sent > 0 else 0
-                            print(f"Relaying: {fps_meas:4.1f} FPS | avg frame: {avg_kb:5.1f} KB | queue: {frame_queue.qsize()}")
-                            last_report = now
+                    relay_frames(
+                        camera.iter_content(chunk_size=8192),
+                        frame_interval,
+                        frame_queue,
+                        stats,
+                        stop_event,
+                        args.max_frame_bytes,
+                    )
             else:
                 camera = open_urllib_stream(args.camera_url, timeout=10)
                 print("Camera connected! Streaming at high FPS to Render...")
-                stream_iter = iter_camera_chunks(camera)
-                last_upload = 0.0
-                last_report = time.monotonic()
+                relay_frames(
+                    iter_camera_chunks(camera),
+                    frame_interval,
+                    frame_queue,
+                    stats,
+                    stop_event,
+                    args.max_frame_bytes,
+                )
 
-                for frame in extract_frames(stream_iter, args.max_frame_bytes):
-                    now = time.monotonic()
-                    wait = frame_interval - (now - last_upload)
-                    if wait > 0:
-                        time.sleep(wait)
-                    last_upload = time.monotonic()
-
-                    try:
-                        frame_queue.put_nowait(frame)
-                    except queue.Full:
-                        try:
-                            frame_queue.get_nowait()
-                            frame_queue.task_done()
-                        except queue.Empty:
-                            pass
-                        try:
-                            frame_queue.put_nowait(frame)
-                        except queue.Full:
-                            pass
-
-                    if now - last_report >= 1.5:
-                        elapsed = now - last_report
-                        with stats["lock"]:
-                            r_sent = stats["recent_sent"]
-                            r_bytes = stats["recent_bytes"]
-                            stats["recent_sent"] = 0
-                            stats["recent_bytes"] = 0
-                        fps_meas = r_sent / elapsed if elapsed > 0 else 0
-                        avg_kb = (r_bytes / r_sent / 1024) if r_sent > 0 else 0
-                        print(f"Relaying: {fps_meas:4.1f} FPS | avg frame: {avg_kb:5.1f} KB | queue: {frame_queue.qsize()}")
-                        last_report = now
-
+            if stop_event.is_set():
+                break
             print("Camera stream ended. Reconnecting in 2 seconds...")
         except KeyboardInterrupt:
             stop_event.set()
@@ -333,6 +337,14 @@ def main():
             elif "timed out" in err_str:
                 print("-> Hint: Stream timed out. Ensure the phone/ESP32 is awake and streaming.")
         time.sleep(2)
+
+    with stats["lock"]:
+        fatal_error = stats["fatal_error"]
+        fatal_code = stats["fatal_code"]
+    if fatal_error:
+        print(fatal_error)
+        return fatal_code or 1
+    return 0
 
 
 if __name__ == "__main__":
