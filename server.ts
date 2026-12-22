@@ -18,10 +18,12 @@ import cookieParser from "cookie-parser";
 import { AuthError, getAuthStore } from "./authStore.js";
 import { HardwareAdapter } from "./hardware/hardwareAdapter.js";
 import { validateCamUrl, isValidJpeg, extractFirstJpegFrame } from "./hardware/cameraService.js";
+import { NodeMcuMotorService, isValidMotorCommand } from "./hardware/motorService.js";
 
 dotenv.config();
 
 export const hardwareAdapter = new HardwareAdapter();
+export const motorService = new NodeMcuMotorService();
 
 function isCloudRuntime(): boolean {
   return Boolean(hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL);
@@ -2385,6 +2387,96 @@ app.post("/api/hardware/servo-test", requireOperatorOrAdmin, async (req, res) =>
     time: new Date().toLocaleTimeString(),
   });
   res.status(result.ok ? 200 : 400).json({ success: result.ok, ...result });
+});
+
+// ==========================================================
+// NODEMCU ESP8266 MOTOR CONTROLLER API (/api/motors/*)
+// Supports direct local HTTP proxy (default 192.168.4.1) and Cloud Relay polling
+// ==========================================================
+app.get("/api/motors/status", authenticateToken, async (req, res) => {
+  const quick = req.query.quick === "true";
+  const isCloud = isCloudRuntime();
+  if (!isCloud && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Motor status is restricted to local host execution." });
+  }
+  const status = quick
+    ? motorService.getSnapshot(isCloud)
+    : await motorService.checkStatus(isCloud);
+  res.json({ success: true, ...status });
+});
+
+app.post("/api/motors/config", requireAdmin, (req, res) => {
+  const isCloud = isCloudRuntime();
+  if (!isCloud && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Updating motor controller IP is restricted to local host execution." });
+  }
+  const { targetUrl, ip, port } = req.body || {};
+  let candidate = typeof targetUrl === "string" ? targetUrl.trim() : "";
+  if (!candidate && typeof ip === "string" && ip.trim()) {
+    const cleanIp = ip.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+    const portNum = port !== undefined ? Number(port) : 80;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ success: false, message: "Port must be between 1 and 65535." });
+    }
+    candidate = portNum === 80 ? `http://${cleanIp}` : `http://${cleanIp}:${portNum}`;
+  }
+  const updated = motorService.updateConfig(candidate);
+  if (!updated.ok) {
+    return res.status(400).json({ success: false, message: updated.reason || "Invalid motor controller address." });
+  }
+  eventLogs.unshift({
+    type: "HARDWARE",
+    message: `NodeMCU motor target updated to ${updated.targetHost}`,
+    time: new Date().toLocaleTimeString(),
+  });
+  res.json({ success: true, ...motorService.getSnapshot(isCloud) });
+});
+
+app.post("/api/motors/command", requireOperatorOrAdmin, async (req, res) => {
+  const isCloud = isCloudRuntime();
+  if (!isCloud && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Motor control is restricted to local host execution." });
+  }
+  const rawCommand = String(req.body?.command || "").trim().toLowerCase();
+  if (!isValidMotorCommand(rawCommand)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid motor command. Allowed: p1forward, p1reverse, p1stop, p2forward, p2reverse, p2stop, allforward, allreverse, stop, left, right.",
+    });
+  }
+  const result = await motorService.executeCommand(rawCommand, isCloud);
+  eventLogs.unshift({
+    type: result.success ? "PROPULSION" : "WARNING",
+    message: `NodeMCU ${rawCommand}: ${result.message}`,
+    time: new Date().toLocaleTimeString(),
+  });
+  res.status(result.success ? 200 : result.mode === "RELAY" ? 503 : 502).json(result);
+});
+
+app.get("/api/motors/relay/poll", requireOperatorOrAdmin, (req, res) => {
+  if (!isCloudRuntime() && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Motor relay is restricted in local mode." });
+  }
+  res.json({ success: true, ...motorService.pollRelayCommands() });
+});
+
+app.post("/api/motors/relay/ack", requireOperatorOrAdmin, (req, res) => {
+  if (!isCloudRuntime() && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Motor relay is restricted in local mode." });
+  }
+  const seq = Number(req.body?.seq);
+  if (!Number.isInteger(seq) || seq <= 0) {
+    return res.status(400).json({ success: false, message: "Valid positive integer seq is required." });
+  }
+  const success = Boolean(req.body?.success);
+  const responseText = typeof req.body?.responseText === "string"
+    ? req.body.responseText.trim().slice(0, 256)
+    : undefined;
+  const error = typeof req.body?.error === "string"
+    ? req.body.error.trim().slice(0, 256)
+    : undefined;
+  const acked = motorService.ackRelayCommand({ seq, success, responseText, error });
+  res.json({ success: true, found: Boolean(acked), result: acked });
 });
 
 

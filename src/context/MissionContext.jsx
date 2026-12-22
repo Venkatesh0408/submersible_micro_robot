@@ -3,7 +3,8 @@ import {
     useContext,
     useState,
     useEffect,
-    useRef
+    useRef,
+    useCallback
 } from "react";
 import * as api from "../services/api";
 
@@ -675,7 +676,7 @@ export const MissionProvider = ({ children }) => {
         // =====================================================
     // MANUAL MOVE
     // =====================================================
-    const manualMove = (dir) => {
+    const manualMove = useCallback((dir) => {
         setRobot(prev => {
             let lat = prev.latitude;
             let lng = prev.longitude;
@@ -691,7 +692,7 @@ export const MissionProvider = ({ children }) => {
                 status: "MANUAL"
             };
         });
-    };
+    }, []);
 
     // =====================================================
     // CONTEXT VALUE

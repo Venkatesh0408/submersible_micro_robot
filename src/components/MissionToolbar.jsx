@@ -8,7 +8,10 @@ import {
     clearEstop,
     testMotor,
     testServo,
-    getHardwareStatus
+    getHardwareStatus,
+    getNodeMcuMotorStatus,
+    sendNodeMcuMotorCommand,
+    updateNodeMcuMotorConfig
 } from "../services/api";
 import {
     Sliders,
@@ -21,10 +24,10 @@ import {
     Home,
     Camera,
     Compass,
-    Activity,
     ChevronDown,
     ChevronUp,
-    Zap
+    Wifi,
+    RefreshCw
 } from "lucide-react";
 
 export default function MissionToolbar() {
@@ -43,8 +46,26 @@ export default function MissionToolbar() {
 
     // Unified Movement & Direction State
     const [activeDir, setActiveDir] = useState(null);
+    const activeDirRef = useRef(null);
     const [movementStatus, setMovementStatus] = useState("IDLE");
     const moveIntervalRef = useRef(null);
+
+    // NodeMCU ESP8266 L298N Motor Controller State (Default 192.168.4.1)
+    const [motorState, setMotorState] = useState({
+        online: false,
+        mode: "DIRECT",
+        targetHost: "192.168.4.1",
+        pair1: "STOP",
+        pair2: "STOP",
+        lastCommand: "Ready to control motors",
+        lastError: null
+    });
+    const [driveMotorsWithDpad, setDriveMotorsWithDpad] = useState(true);
+    const [motorBusy, setMotorBusy] = useState(false);
+    const [editingMotorIp, setEditingMotorIp] = useState(false);
+    const editingMotorIpRef = useRef(false);
+    editingMotorIpRef.current = editingMotorIp;
+    const [motorIpDraft, setMotorIpDraft] = useState("192.168.4.1");
 
     // Hardware Abstraction Layer (HAL) States
     const [hwArmed, setHwArmed] = useState(false);
@@ -55,7 +76,40 @@ export default function MissionToolbar() {
     const [showBenchTools, setShowBenchTools] = useState(false);
     const [isExecutingCmd, setIsExecutingCmd] = useState(false);
 
-    // Sync hardware diagnostics status periodically
+    const refreshNodeMcuStatus = useCallback(async (quick = false) => {
+        try {
+            const res = await getNodeMcuMotorStatus(quick);
+            if (res && res.success) {
+                setMotorState((prev) => ({
+                    ...prev,
+                    online: Boolean(res.online),
+                    mode: res.mode || prev.mode,
+                    targetHost: res.targetHost || prev.targetHost,
+                    pair1: res.pair1 || prev.pair1,
+                    pair2: res.pair2 || prev.pair2,
+                    lastCommand: res.lastCommand || prev.lastCommand,
+                    lastError: res.lastError || null
+                }));
+                if (res.targetHost && !editingMotorIpRef.current) {
+                    setMotorIpDraft(res.targetHost);
+                }
+            } else {
+                setMotorState((prev) => ({
+                    ...prev,
+                    online: false,
+                    lastError: res?.message || "NodeMCU status check timed out or unauthorized"
+                }));
+            }
+        } catch {
+            setMotorState((prev) => ({
+                ...prev,
+                online: false,
+                lastError: "NodeMCU status unreachable"
+            }));
+        }
+    }, []);
+
+    // Sync hardware & NodeMCU motor status periodically
     useEffect(() => {
         let isMounted = true;
         const syncHw = async () => {
@@ -69,15 +123,62 @@ export default function MissionToolbar() {
             } catch {
                 // Ignore background poll errors in simulation
             }
+            if (isMounted) {
+                await refreshNodeMcuStatus(false);
+            }
         };
 
         syncHw();
-        const timer = setInterval(syncHw, 3000);
+        const timer = setInterval(syncHw, 5000);
         return () => {
             isMounted = false;
             clearInterval(timer);
         };
+    }, [refreshNodeMcuStatus]);
+
+    const sendMotorCommand = useCallback(async (command, { silent = false } = {}) => {
+        setMotorBusy(true);
+        try {
+            const res = await sendNodeMcuMotorCommand(command);
+            if (res) {
+                setMotorState((prev) => ({
+                    ...prev,
+                    online: Boolean(res.success),
+                    mode: res.mode || prev.mode,
+                    targetHost: res.targetHost || prev.targetHost,
+                    pair1: res.pair1 || prev.pair1,
+                    pair2: res.pair2 || prev.pair2,
+                    lastCommand: res.responseText || res.message || prev.lastCommand,
+                    lastError: res.success ? null : (res.message || "Connection Error")
+                }));
+                if (!res.success && !silent) {
+                    toast.warning(res.message || "NodeMCU motor controller unreachable");
+                }
+            } else if (!silent) {
+                toast.warning("Motor command failed — sign in as operator/admin or check NodeMCU Wi-Fi");
+            }
+            return res;
+        } finally {
+            setMotorBusy(false);
+        }
     }, []);
+
+    const handleSaveMotorIp = async (e) => {
+        e.preventDefault();
+        const res = await updateNodeMcuMotorConfig(motorIpDraft);
+        if (res && res.success) {
+            setEditingMotorIp(false);
+            setMotorState((prev) => ({
+                ...prev,
+                targetHost: res.targetHost || motorIpDraft,
+                lastError: null
+            }));
+            toast.success(`NodeMCU target set to ${res.targetHost || motorIpDraft}`);
+            refreshNodeMcuStatus(false);
+        } else {
+            toast.error(res?.message || "Invalid private LAN IP (e.g. 192.168.4.1)");
+        }
+    };
 
     // Mission Control Handlers
     function startHandler() {
@@ -115,99 +216,140 @@ export default function MissionToolbar() {
         try { await captureImage(); } catch { /* demo mode */ }
     }
 
-    async function handleEmergency() {
+    const handleEmergency = useCallback(async () => {
+        if (moveIntervalRef.current) {
+            clearInterval(moveIntervalRef.current);
+            moveIntervalRef.current = null;
+        }
+        activeDirRef.current = null;
+        setActiveDir(null);
         emergencyStop();
         setHwEstop(true);
         setHwArmed(false);
         setMovementStatus("EMERGENCY STOP");
         try {
-            await emergencyStop();
+            await sendMotorCommand("stop", { silent: true });
         } catch {}
-        toast.error("EMERGENCY STOP ACTIVATED — Motors disarmed", { title: "Safety Halt" });
-    }
+        toast.error("EMERGENCY STOP ACTIVATED — Motors stopped & disarmed", { title: "Safety Halt" });
+    }, [emergencyStop, sendMotorCommand]);
 
-    // Direction Movement Logic (WASD & Keyboard + D-Pad)
+    // Direction Movement Logic (WASD & Keyboard + D-Pad -> Simulation + NodeMCU L298N)
     const startMoving = useCallback((dir) => {
-        if (moveIntervalRef.current) return;
-        setActiveDir(dir);
-        const label = dir === "up" ? "FORWARD" : dir === "down" ? "REVERSE" : dir === "left" ? "TURNING LEFT" : "TURNING RIGHT";
-        setMovementStatus(label);
-        manualMove(dir);
-        moveIntervalRef.current = setInterval(() => {
-            manualMove(dir);
-        }, 100);
-    }, [manualMove]);
-
-    const stopMoving = useCallback(() => {
+        if (activeDirRef.current === dir && moveIntervalRef.current) return;
         if (moveIntervalRef.current) {
             clearInterval(moveIntervalRef.current);
             moveIntervalRef.current = null;
         }
-        setActiveDir(null);
-        if (movementStatus !== "SURVEYING" && movementStatus !== "EMERGENCY STOP") {
-            setMovementStatus("IDLE");
+        activeDirRef.current = dir;
+        setActiveDir(dir);
+        const label = dir === "up" ? "FORWARD" : dir === "down" ? "REVERSE" : dir === "left" ? "TURNING LEFT" : "TURNING RIGHT";
+        setMovementStatus(label);
+        manualMove(dir);
+        if (driveMotorsWithDpad) {
+            const cmd = dir === "up" ? "allforward" : dir === "down" ? "allreverse" : dir;
+            sendMotorCommand(cmd, { silent: true });
         }
-    }, [movementStatus]);
+        moveIntervalRef.current = setInterval(() => {
+            manualMove(dir);
+        }, 100);
+    }, [manualMove, driveMotorsWithDpad, sendMotorCommand]);
 
-    // Keyboard bindings for seamless control at any time
+    const stopMoving = useCallback((expectedDir = null) => {
+        if (expectedDir && activeDirRef.current !== expectedDir) return;
+        const wasMoving = activeDirRef.current !== null;
+        if (moveIntervalRef.current) {
+            clearInterval(moveIntervalRef.current);
+            moveIntervalRef.current = null;
+        }
+        activeDirRef.current = null;
+        setActiveDir(null);
+        setMovementStatus((prev) =>
+            prev !== "SURVEYING" && prev !== "EMERGENCY STOP" ? "IDLE" : prev
+        );
+        if (wasMoving && driveMotorsWithDpad) {
+            sendMotorCommand("stop", { silent: true });
+        }
+    }, [driveMotorsWithDpad, sendMotorCommand]);
+
+    // Keep latest callbacks in refs so keyboard/window safety listeners never reset mid-hold
+    const startMovingRef = useRef(startMoving);
+    startMovingRef.current = startMoving;
+    const stopMovingRef = useRef(stopMoving);
+    stopMovingRef.current = stopMoving;
+    const handleEmergencyRef = useRef(handleEmergency);
+    handleEmergencyRef.current = handleEmergency;
+
+    // Keyboard & window blur/visibility safety bindings
     useEffect(() => {
-        const handleKeyDown = (e) => {
-            if (e.repeat) return;
-            switch(e.key) {
+        const isTypingTarget = (target) => {
+            const tag = target?.tagName?.toUpperCase();
+            return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable;
+        };
+
+        const mapKeyToDir = (key) => {
+            switch (key) {
                 case 'ArrowUp':
                 case 'w':
                 case 'W':
-                    startMoving('up');
-                    break;
+                    return 'up';
                 case 'ArrowDown':
                 case 's':
                 case 'S':
-                    startMoving('down');
-                    break;
+                    return 'down';
                 case 'ArrowLeft':
                 case 'a':
                 case 'A':
-                    startMoving('left');
-                    break;
+                    return 'left';
                 case 'ArrowRight':
                 case 'd':
                 case 'D':
-                    startMoving('right');
-                    break;
-                case ' ':
-                    handleEmergency();
-                    break;
+                    return 'right';
+                default:
+                    return null;
+            }
+        };
+
+        const handleKeyDown = (e) => {
+            if (e.repeat || isTypingTarget(e.target)) return;
+            if (e.key === ' ') {
+                e.preventDefault();
+                handleEmergencyRef.current();
+                return;
+            }
+            const dir = mapKeyToDir(e.key);
+            if (dir) {
+                startMovingRef.current(dir);
             }
         };
 
         const handleKeyUp = (e) => {
-            switch(e.key) {
-                case 'ArrowUp':
-                case 'w':
-                case 'W':
-                case 'ArrowDown':
-                case 's':
-                case 'S':
-                case 'ArrowLeft':
-                case 'a':
-                case 'A':
-                case 'ArrowRight':
-                case 'd':
-                case 'D':
-                    stopMoving();
-                    break;
+            if (isTypingTarget(e.target)) return;
+            const dir = mapKeyToDir(e.key);
+            if (dir) {
+                stopMovingRef.current(dir);
+            }
+        };
+
+        const handleSafetyRelease = () => stopMovingRef.current(null);
+        const handleVisibility = () => {
+            if (document.visibilityState !== "visible") {
+                stopMovingRef.current(null);
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         window.addEventListener('keyup', handleKeyUp);
+        window.addEventListener('blur', handleSafetyRelease);
+        document.addEventListener('visibilitychange', handleVisibility);
 
         return () => {
             window.removeEventListener('keydown', handleKeyDown);
             window.removeEventListener('keyup', handleKeyUp);
-            stopMoving();
+            window.removeEventListener('blur', handleSafetyRelease);
+            document.removeEventListener('visibilitychange', handleVisibility);
+            stopMovingRef.current(null);
         };
-    }, [startMoving, stopMoving]);
+    }, []);
 
     // Hardware Bench Actions
     const handleArmDisarm = async () => {
@@ -365,8 +507,9 @@ export default function MissionToolbar() {
                     <button
                         style={{ ...dPadBtn, border: activeDir === "up" ? "2px solid #22d3ee" : dPadBtn.border }}
                         onPointerDown={() => startMoving("up")}
-                        onPointerUp={stopMoving}
-                        onPointerLeave={stopMoving}
+                        onPointerUp={() => stopMoving("up")}
+                        onPointerCancel={() => stopMoving("up")}
+                        onPointerLeave={() => { if (activeDirRef.current === "up") stopMoving("up"); }}
                         title="Move Forward (W / ArrowUp)"
                     >
                         ▲
@@ -375,8 +518,9 @@ export default function MissionToolbar() {
                     <button
                         style={{ ...dPadBtn, border: activeDir === "left" ? "2px solid #22d3ee" : dPadBtn.border }}
                         onPointerDown={() => startMoving("left")}
-                        onPointerUp={stopMoving}
-                        onPointerLeave={stopMoving}
+                        onPointerUp={() => stopMoving("left")}
+                        onPointerCancel={() => stopMoving("left")}
+                        onPointerLeave={() => { if (activeDirRef.current === "left") stopMoving("left"); }}
                         title="Turn Left (A / ArrowLeft)"
                     >
                         ◀
@@ -384,8 +528,9 @@ export default function MissionToolbar() {
                     <button
                         style={{ ...dPadBtn, border: activeDir === "down" ? "2px solid #22d3ee" : dPadBtn.border }}
                         onPointerDown={() => startMoving("down")}
-                        onPointerUp={stopMoving}
-                        onPointerLeave={stopMoving}
+                        onPointerUp={() => stopMoving("down")}
+                        onPointerCancel={() => stopMoving("down")}
+                        onPointerLeave={() => { if (activeDirRef.current === "down") stopMoving("down"); }}
                         title="Move Reverse (S / ArrowDown)"
                     >
                         ▼
@@ -393,8 +538,9 @@ export default function MissionToolbar() {
                     <button
                         style={{ ...dPadBtn, border: activeDir === "right" ? "2px solid #22d3ee" : dPadBtn.border }}
                         onPointerDown={() => startMoving("right")}
-                        onPointerUp={stopMoving}
-                        onPointerLeave={stopMoving}
+                        onPointerUp={() => stopMoving("right")}
+                        onPointerCancel={() => stopMoving("right")}
+                        onPointerLeave={() => { if (activeDirRef.current === "right") stopMoving("right"); }}
                         title="Turn Right (D / ArrowRight)"
                     >
                         ▶
@@ -442,6 +588,168 @@ export default function MissionToolbar() {
                     >
                         <AlertOctagon size={16} /> EMERGENCY STOP
                     </button>
+                </div>
+            </div>
+
+            {/* NodeMCU ESP8266 L298N 4-Motor Controller (Default: 192.168.4.1) */}
+            <div style={{
+                borderTop: "1px solid rgba(34, 211, 238, 0.15)",
+                paddingTop: "12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: "10px"
+            }}>
+                <div style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "8px"
+                }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <Wifi size={15} style={{ color: motorState.online ? "#4ade80" : "#f59e0b" }} />
+                        <span style={{ color: "#e2e8f0", fontSize: "13px", fontWeight: 700 }}>
+                            NodeMCU L298N Motor Control
+                        </span>
+                        <span style={{
+                            padding: "2px 8px",
+                            borderRadius: "999px",
+                            fontSize: "10.5px",
+                            fontWeight: 700,
+                            background: motorState.online ? "rgba(34, 197, 94, 0.16)" : "rgba(245, 158, 11, 0.16)",
+                            color: motorState.online ? "#4ade80" : "#fbbf24",
+                            border: `1px solid ${motorState.online ? "#22c55e" : "#f59e0b"}`
+                        }}>
+                            {motorState.online ? `ONLINE (${motorState.mode})` : `OFFLINE (${motorState.mode})`}
+                        </span>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                        <label style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "5px",
+                            fontSize: "11px",
+                            color: "#94a3b8",
+                            cursor: "pointer"
+                        }}>
+                            <input
+                                type="checkbox"
+                                checked={driveMotorsWithDpad}
+                                onChange={(e) => setDriveMotorsWithDpad(e.target.checked)}
+                            />
+                            D-Pad Drives Motors
+                        </label>
+
+                        <span style={{ fontSize: "11px", color: "#38bdf8", fontFamily: "monospace" }}>
+                            {motorState.targetHost}
+                        </span>
+
+                        <button
+                            type="button"
+                            onClick={() => setEditingMotorIp((v) => !v)}
+                            style={miniChipBtn}
+                            title="Configure NodeMCU IP (default 192.168.4.1)"
+                        >
+                            {editingMotorIp ? "Cancel" : "Set IP"}
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={() => refreshNodeMcuStatus(false)}
+                            style={miniChipBtn}
+                            title="Ping NodeMCU controller"
+                        >
+                            <RefreshCw size={11} />
+                        </button>
+                    </div>
+                </div>
+
+                {editingMotorIp && (
+                    <form onSubmit={handleSaveMotorIp} style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <input
+                            type="text"
+                            value={motorIpDraft}
+                            onChange={(e) => setMotorIpDraft(e.target.value)}
+                            placeholder="192.168.4.1"
+                            style={{
+                                flex: 1,
+                                background: "#080e1a",
+                                border: "1px solid rgba(56, 189, 248, 0.4)",
+                                borderRadius: "6px",
+                                color: "#e2e8f0",
+                                padding: "5px 8px",
+                                fontSize: "12px",
+                                fontFamily: "monospace"
+                            }}
+                        />
+                        <button type="submit" style={{ ...miniChipBtn, background: "#0284c7", color: "#fff", borderColor: "#38bdf8" }}>
+                            Save Target
+                        </button>
+                    </form>
+                )}
+
+                <div style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
+                    gap: "8px"
+                }}>
+                    {NODEMCU_MOTOR_GROUPS.map((group) => {
+                        const groupStatus = group.stateKey === "all"
+                            ? (motorState.pair1 === motorState.pair2 ? motorState.pair1 : "MIXED")
+                            : motorState[group.stateKey];
+                        return (
+                            <div
+                                key={group.id}
+                                style={{
+                                    background: "#080e1a",
+                                    border: "1px solid rgba(34, 211, 238, 0.16)",
+                                    borderRadius: "10px",
+                                    padding: "9px",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "7px"
+                                }}
+                            >
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                                    <span style={{ fontSize: "11px", fontWeight: 700, color: "#cbd5e1" }}>
+                                        {group.title}
+                                    </span>
+                                    <span style={{ fontSize: "10px", fontWeight: 700, color: "#38bdf8", fontFamily: "monospace" }}>
+                                        {groupStatus}
+                                    </span>
+                                </div>
+                                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "5px" }}>
+                                    {group.buttons.map((btn) => {
+                                        const isActive = groupStatus === btn.matchState;
+                                        return (
+                                            <button
+                                                key={btn.command}
+                                                type="button"
+                                                disabled={motorBusy}
+                                                onClick={() => sendMotorCommand(btn.command)}
+                                                style={motorGroupBtn(btn.tone, isActive)}
+                                            >
+                                                {btn.label}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+
+                <div style={{
+                    fontSize: "11.5px",
+                    fontFamily: "monospace",
+                    color: motorState.lastError ? "#fca5a5" : "#67e8f9",
+                    background: "#080e1a",
+                    padding: "6px 10px",
+                    borderRadius: "6px",
+                    border: "1px solid rgba(255, 255, 255, 0.06)"
+                }}>
+                    {motorState.lastError || motorState.lastCommand}
                 </div>
             </div>
 
@@ -623,6 +931,76 @@ export default function MissionToolbar() {
         </div>
     );
 }
+
+const NODEMCU_MOTOR_GROUPS = [
+    {
+        id: "pair1",
+        title: "PAIR 1 (M1 & M2)",
+        stateKey: "pair1",
+        buttons: [
+            { command: "p1forward", label: "FWD", tone: "forward", matchState: "FORWARD" },
+            { command: "p1reverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
+            { command: "p1stop", label: "STOP", tone: "stop", matchState: "STOP" }
+        ]
+    },
+    {
+        id: "pair2",
+        title: "PAIR 2 (M3 & M4)",
+        stateKey: "pair2",
+        buttons: [
+            { command: "p2forward", label: "FWD", tone: "forward", matchState: "FORWARD" },
+            { command: "p2reverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
+            { command: "p2stop", label: "STOP", tone: "stop", matchState: "STOP" }
+        ]
+    },
+    {
+        id: "all",
+        title: "ALL 4 MOTORS",
+        stateKey: "all",
+        buttons: [
+            { command: "allforward", label: "FWD", tone: "all", matchState: "FORWARD" },
+            { command: "allreverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
+            { command: "stop", label: "STOP", tone: "stop", matchState: "STOP" }
+        ]
+    }
+];
+
+const MOTOR_TONE_COLORS = {
+    forward: "#16a34a",
+    all: "#2563eb",
+    reverse: "#dc2626",
+    stop: "#475569"
+};
+
+const motorGroupBtn = (tone, isActive) => {
+    const base = MOTOR_TONE_COLORS[tone] || "#475569";
+    return {
+        padding: "7px 4px",
+        borderRadius: "7px",
+        border: isActive ? "2px solid #e2e8f0" : `1px solid ${base}`,
+        background: isActive ? base : `${base}44`,
+        color: "#ffffff",
+        fontSize: "10.5px",
+        fontWeight: 700,
+        cursor: "pointer",
+        boxShadow: isActive ? `0 0 10px ${base}99` : "none",
+        transition: "all 0.12s ease"
+    };
+};
+
+const miniChipBtn = {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: "4px",
+    padding: "3px 8px",
+    borderRadius: "6px",
+    border: "1px solid rgba(56, 189, 248, 0.35)",
+    background: "rgba(15, 23, 42, 0.8)",
+    color: "#38bdf8",
+    fontSize: "11px",
+    fontWeight: 600,
+    cursor: "pointer"
+};
 
 const dPadBtn = {
     background: "linear-gradient(135deg, #1e293b, #0f172a)",

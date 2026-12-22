@@ -251,6 +251,35 @@ export async function testServo(channel = 1, angleDeg = 90) {
 }
 
 // ======================================================
+// NODEMCU ESP8266 L298N MOTOR CONTROLLER (/api/motors/*)
+// ======================================================
+
+export async function getNodeMcuMotorStatus(quick = false) {
+    return await safeFetchJson(`${BASE_URL}/api/motors/status?quick=${quick ? "true" : "false"}`, {
+        timeoutMs: 4500
+    });
+}
+
+export async function sendNodeMcuMotorCommand(command) {
+    return await safeFetchJson(`${BASE_URL}/api/motors/command`, {
+        method: "POST",
+        timeoutMs: 4000,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command })
+    });
+}
+
+export async function updateNodeMcuMotorConfig(ipOrUrl) {
+    const trimmed = String(ipOrUrl || "").trim();
+    const body = /^https?:\/\//i.test(trimmed) ? { targetUrl: trimmed } : { ip: trimmed };
+    return await safeFetchJson(`${BASE_URL}/api/motors/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+}
+
+// ======================================================
 // SENSOR
 // ======================================================
 

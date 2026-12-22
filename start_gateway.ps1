@@ -1,6 +1,8 @@
-# VSTY Camera Gateway Launcher for Windows PowerShell 5.1+
+# VSTY Camera & Motor Gateway Launcher for Windows PowerShell 5.1+
 param(
     [string]$CameraIP = "192.168.43.166",
+    [string]$MotorIP = "",
+    [switch]$MotorsOnly,
     [string]$Token = $env:VSTY_AUTH_TOKEN
 )
 
@@ -26,8 +28,9 @@ Write-Host "Target Camera     : " -NoNewline
 Write-Host $CameraIP -ForegroundColor Green
 Write-Host ""
 
-# 2. Extract clean camera host from IP, host:port, or full URL and check subnet alignment
-$camHost = $CameraIP -replace '^https?://', ''
+# 2. Extract clean target host and check subnet alignment (skip camera check in -MotorsOnly mode)
+$subnetCheckHost = if ($MotorsOnly) { if ($MotorIP) { $MotorIP } else { "192.168.4.1" } } else { $CameraIP }
+$camHost = $subnetCheckHost -replace '^https?://', ''
 $camHost = ($camHost -split '/')[0]
 $camHost = ($camHost -split ':')[0]
 
@@ -39,9 +42,9 @@ if ($camParts.Count -eq 4 -and $localParts.Count -eq 4) {
     if ($camPrefix -ne $localPrefix -and $camHost -notlike "192.168.4.*") {
         Write-Host "[!] NETWORK MISMATCH DETECTED!" -ForegroundColor Red
         Write-Host "    Your laptop is connected to: '$wifiDisplay' ($ipDisplay)" -ForegroundColor Yellow
-        Write-Host "    The camera host is set to  : $camHost" -ForegroundColor Yellow
+        Write-Host "    The target device is set to: $camHost" -ForegroundColor Yellow
         Write-Host ""
-        Write-Host "    -> Ensure both your laptop and ESP32/phone are connected to the same Wi-Fi / hotspot." -ForegroundColor Cyan
+        Write-Host "    -> Ensure both your laptop and ESP device are connected to the same Wi-Fi / hotspot." -ForegroundColor Cyan
         Write-Host ""
     }
 }
@@ -67,10 +70,26 @@ if ($CameraIP -like "http*") {
     $targetUrl = "http://${CameraIP}:81/stream"
 }
 
-# 5. Run the Python Gateway
+# 5. Resolve Optional NodeMCU Motor Controller URL & Run Python Gateway
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $scriptDir
 
-Write-Host "Connecting to stream: $targetUrl" -ForegroundColor Cyan
+$gatewayArgs = @("-u", "tools/camera_gateway.py", "--token", $Token)
+if ($MotorsOnly) {
+    $gatewayArgs += "--no-camera"
+    if (-not $MotorIP) {
+        $MotorIP = "192.168.4.1"
+    }
+} else {
+    Write-Host "Connecting to stream: $targetUrl" -ForegroundColor Cyan
+    $gatewayArgs += @("--camera-url", $targetUrl, "--fps", "60", "--workers", "8")
+}
+
+if ($MotorIP) {
+    $motorUrl = if ($MotorIP -like "http*") { $MotorIP } else { "http://$MotorIP" }
+    Write-Host "Relaying motors to  : $motorUrl" -ForegroundColor Cyan
+    $gatewayArgs += @("--motor-url", $motorUrl)
+}
+
 Write-Host "Starting gateway relay..." -ForegroundColor Cyan
-py -u tools/camera_gateway.py --camera-url "$targetUrl" --token "$Token" --fps 60 --workers 8
+& py @gatewayArgs

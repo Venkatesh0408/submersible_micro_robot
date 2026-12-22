@@ -2,6 +2,7 @@
 """VSTY high-performance camera gateway: pull ESP32-CAM or phone IP webcam MJPEG locally and relay JPEG frames to Render with multi-threaded pipelining."""
 
 import argparse
+import json
 import os
 import queue
 import socket
@@ -35,8 +36,10 @@ def get_local_ip():
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Relay ESP32-CAM or Phone MJPEG to the VSTY Render dashboard at high FPS.")
+    parser = argparse.ArgumentParser(description="Relay ESP32-CAM MJPEG and/or NodeMCU motor commands between local LAN/AP and Render.")
     parser.add_argument("--camera-url", default=DEFAULT_CAMERA, help="Local ESP32-CAM / Phone MJPEG URL (e.g. http://10.31.142.33:8080/video)")
+    parser.add_argument("--motor-url", default="", help="Optional NodeMCU motor controller base URL (e.g. http://192.168.4.1)")
+    parser.add_argument("--no-camera", action="store_true", help="Run only the NodeMCU motor relay without connecting to a camera stream")
     parser.add_argument("--server-url", default=DEFAULT_SERVER, help="VSTY Render server base URL")
     parser.add_argument("--token", default=None, help="VSTY operator authentication token (or set VSTY_AUTH_TOKEN)")
     parser.add_argument("--fps", type=float, default=60.0, help="Target upload frame rate (default: 60; server safety ceiling: 60)")
@@ -205,6 +208,95 @@ def relay_frames(stream_iter, frame_interval, frame_queue, stats, stop_event, ma
             last_report = now
 
 
+def _http_json(session, url, method="GET", headers=None, payload=None, timeout=5):
+    """Send an HTTP GET/POST JSON request using requests if available, else urllib."""
+    req_headers = dict(headers or {})
+    body_bytes = None
+    if payload is not None:
+        body_bytes = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+
+    if HAVE_REQUESTS and session is not None:
+        connect_t = min(3.0, float(timeout))
+        resp = session.request(method, url, headers=req_headers, data=body_bytes, timeout=(connect_t, float(timeout)))
+        data = None
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        return resp.status_code, resp.text, data
+
+    req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = r.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(text)
+            except Exception:
+                data = None
+            return r.status, text, data
+    except urllib.error.HTTPError as err:
+        text = ""
+        try:
+            text = err.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return err.code, text, None
+
+
+def _dispatch_local_motor(session, motor_base, path, fallback_paths):
+    """Forward a motor command path to the local NodeMCU ESP8266 over HTTP."""
+    status, text, _ = _http_json(session, motor_base + path, method="GET", timeout=1.5)
+    if 200 <= status < 300:
+        return True, (text or "").strip() or path, None
+    if status == 404 and fallback_paths:
+        for sub_path in fallback_paths:
+            sub_status, sub_text, _ = _http_json(session, motor_base + sub_path, method="GET", timeout=1.5)
+            if not (200 <= sub_status < 300):
+                return False, None, f"Fallback route {sub_path} returned HTTP {sub_status}"
+        return True, "Executed differential motor turn", None
+    return False, None, f"NodeMCU returned HTTP {status}"
+
+
+def motor_relay_worker(server_base, token, motor_base, stats, stop_event):
+    """Poll Render for queued NodeMCU motor commands and forward them to local http://192.168.4.1."""
+    poll_url = server_base + "/api/motors/relay/poll"
+    ack_url = server_base + "/api/motors/relay/ack"
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+
+    cloud_session = requests.Session() if HAVE_REQUESTS else None
+    local_session = requests.Session() if HAVE_REQUESTS else None
+
+    while not stop_event.is_set():
+        try:
+            status, _, data = _http_json(cloud_session, poll_url, method="GET", headers=headers, timeout=4)
+            if status in (401, 403):
+                with stats["lock"]:
+                    stats["fatal_code"] = 3
+                    stats["fatal_error"] = f"ERROR: Render rejected motor relay token (HTTP {status}). Sign in again."
+                stop_event.set()
+                return
+            if status == 200 and isinstance(data, dict):
+                for cmd in data.get("commands") or []:
+                    seq = cmd.get("seq")
+                    path = cmd.get("path") or ""
+                    fallback_paths = cmd.get("fallbackPaths") or []
+                    if not seq or not path:
+                        continue
+                    try:
+                        ok, resp_text, err_msg = _dispatch_local_motor(local_session, motor_base, path, fallback_paths)
+                    except Exception as exc:
+                        ok, resp_text, err_msg = False, None, str(exc)
+
+                    ack_payload = {"seq": seq, "success": ok, "responseText": resp_text, "error": err_msg}
+                    _http_json(cloud_session, ack_url, method="POST", headers=headers, payload=ack_payload, timeout=4)
+                    label = resp_text if ok else f"FAILED ({err_msg})"
+                    print(f"[MOTOR] {cmd.get('command', path)} -> {label}")
+        except Exception:
+            pass
+        stop_event.wait(0.25)
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         try:
@@ -219,12 +311,24 @@ def main():
         print("Tip: Click 'Copy Gateway Token' on your Render dashboard to get it.")
         return 2
 
-    if args.fps <= 0 or args.fps > 60:
+    if not args.no_camera and (args.fps <= 0 or args.fps > 60):
         print("ERROR: --fps must be greater than 0 and no more than 60.")
         return 2
 
+    motor_base = ""
+    if args.motor_url:
+        m_parsed = urlparse(args.motor_url.strip())
+        if m_parsed.scheme not in ("http", "https") or not m_parsed.hostname:
+            print("ERROR: --motor-url must be a valid http:// or https:// URL (e.g. http://192.168.4.1).")
+            return 2
+        motor_base = f"{m_parsed.scheme}://{m_parsed.netloc}".rstrip("/")
+
+    if args.no_camera and not motor_base:
+        print("ERROR: --no-camera requires --motor-url (e.g. --motor-url http://192.168.4.1).")
+        return 2
+
     parsed = urlparse(args.camera_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if not args.no_camera and (parsed.scheme not in ("http", "https") or not parsed.hostname):
         print("ERROR: --camera-url must be a valid http:// or https:// URL.")
         return 2
 
@@ -236,20 +340,24 @@ def main():
     cam_host = parsed.hostname or ""
 
     print("=" * 65)
-    print("      VSTY High-Speed Camera Gateway (Laptop -> Render Cloud)     ")
+    print("      VSTY Hardware Gateway (Laptop -> Render Cloud Relay)       ")
     print("=" * 65)
     print("Laptop IP  : " + local_ip)
-    print("Camera URL : " + args.camera_url)
+    if not args.no_camera:
+        print("Camera URL : " + args.camera_url)
+    if motor_base:
+        print("Motor URL  : " + motor_base + " (NodeMCU L298N Relay Active)")
     print("Render URL : " + server)
-    print("Target FPS : " + str(args.fps) + " FPS (server ceiling: 60)")
-    print("Workers    : " + str(args.workers) + " parallel upload threads (anti-latency pipeline)")
+    if not args.no_camera:
+        print("Target FPS : " + str(args.fps) + " FPS (server ceiling: 60)")
+        print("Workers    : " + str(args.workers) + " parallel upload threads (anti-latency pipeline)")
     if HAVE_REQUESTS:
         print("Engine     : requests (high-performance keep-alive connection pool)")
     else:
         print("Engine     : Python standard library (urllib)")
     print("Press Ctrl+C to stop.\n")
 
-    if cam_host and cam_host not in ("127.0.0.1", "localhost"):
+    if not args.no_camera and cam_host and cam_host not in ("127.0.0.1", "localhost"):
         cam_prefix = ".".join(cam_host.split(".")[:3])
         local_prefix = ".".join(local_ip.split(".")[:3])
         if cam_prefix != local_prefix and not cam_host.startswith("192.168.4."):
@@ -273,7 +381,31 @@ def main():
     }
     stop_event = threading.Event()
 
-    # Launch worker threads
+    if motor_base:
+        motor_thread = threading.Thread(
+            target=motor_relay_worker,
+            args=(server, token, motor_base, stats, stop_event),
+            daemon=True,
+        )
+        motor_thread.start()
+
+    if args.no_camera:
+        try:
+            while not stop_event.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            stop_event.set()
+            print("\nMotor relay stopped.")
+            return 0
+        with stats["lock"]:
+            fatal_error = stats["fatal_error"]
+            fatal_code = stats["fatal_code"]
+        if fatal_error:
+            print(fatal_error)
+            return fatal_code or 1
+        return 0
+
+    # Launch camera upload worker threads
     workers = []
     for wid in range(args.workers):
         t = threading.Thread(
@@ -336,7 +468,7 @@ def main():
                 print("-> Hint: Network unreachable. Make sure laptop and camera are on the same Wi-Fi.")
             elif "timed out" in err_str:
                 print("-> Hint: Stream timed out. Ensure the phone/ESP32 is awake and streaming.")
-        time.sleep(2)
+        stop_event.wait(2)
 
     with stats["lock"]:
         fatal_error = stats["fatal_error"]

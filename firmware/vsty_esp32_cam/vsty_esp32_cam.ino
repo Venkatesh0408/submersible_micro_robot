@@ -44,8 +44,8 @@
 // 1. WI-FI CONFIGURATION
 // ============================================================================
 // Replace with your 2.4 GHz Wi-Fi Router or Phone Hotspot credentials:
-const char* WIFI_SSID     = "GalaxyA14";
-const char* WIFI_PASSWORD = "987654321";
+const char* WIFI_SSID     = "VENKYII";
+const char* WIFI_PASSWORD = "123456789";
 
 // Wi-Fi Access Point fallback (used when router/hotspot is unreachable)
 const char* AP_SSID       = "VSTY-ROBOT-CAM";
@@ -88,6 +88,7 @@ static const char* STREAM_PART         = "Content-Type: image/jpeg\r\nContent-Le
 static httpd_handle_t camera_httpd = NULL;
 static httpd_handle_t stream_httpd = NULL;
 static bool servers_started = false;
+static bool hardware_jpeg = true;
 
 // ============================================================================
 // 4. HTTP REQUEST HANDLERS
@@ -140,10 +141,57 @@ static esp_err_t index_handler(httpd_req_t *req) {
   return httpd_resp_send(req, html.c_str(), html.length());
 }
 
-// Single JPEG snapshot handler (/capture and /shot.jpg)
-static esp_err_t capture_handler(httpd_req_t *req) {
+// Shared helper: captures a frame as JPEG (passes through hardware JPEG or converts RGB565 via frame2jpg)
+static bool acquireJpegFrame(uint8_t **outBuf, size_t *outLen, camera_fb_t **outFb, bool *mustFreeBuf) {
+  *outBuf = NULL;
+  *outLen = 0;
+  *outFb = NULL;
+  *mustFreeBuf = false;
+
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
+    return false;
+  }
+
+  if (fb->format == PIXFORMAT_JPEG) {
+    *outBuf = fb->buf;
+    *outLen = fb->len;
+    *outFb = fb;
+    return true;
+  }
+
+  uint8_t *jpgBuf = NULL;
+  size_t jpgLen = 0;
+  bool converted = frame2jpg(fb, 80, &jpgBuf, &jpgLen);
+  esp_camera_fb_return(fb);
+
+  if (!converted || !jpgBuf || jpgLen == 0) {
+    if (jpgBuf) free(jpgBuf);
+    return false;
+  }
+
+  *outBuf = jpgBuf;
+  *outLen = jpgLen;
+  *mustFreeBuf = true;
+  return true;
+}
+
+static void releaseJpegFrame(uint8_t *buf, camera_fb_t *fb, bool mustFreeBuf) {
+  if (fb != NULL) {
+    esp_camera_fb_return(fb);
+  } else if (mustFreeBuf && buf != NULL) {
+    free(buf);
+  }
+}
+
+// Single JPEG snapshot handler (/capture and /shot.jpg)
+static esp_err_t capture_handler(httpd_req_t *req) {
+  uint8_t *jpgBuf = NULL;
+  size_t jpgLen = 0;
+  camera_fb_t *fb = NULL;
+  bool mustFree = false;
+
+  if (!acquireJpegFrame(&jpgBuf, &jpgLen, &fb, &mustFree)) {
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
@@ -152,23 +200,26 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, OPTIONS");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "*");
-  esp_err_t res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-  esp_camera_fb_return(fb);
+  esp_err_t res = httpd_resp_send(req, (const char *)jpgBuf, jpgLen);
+  releaseJpegFrame(jpgBuf, fb, mustFree);
   return res;
 }
 
 // Health and telemetry JSON status handler (/status)
 static esp_err_t status_handler(httpd_req_t *req) {
-  char json[256];
+  char json[300];
   IPAddress ip = (WiFi.getMode() == WIFI_AP) ? WiFi.softAPIP() : WiFi.localIP();
+  sensor_t *s = esp_camera_sensor_get();
   snprintf(json, sizeof(json),
-           "{\"online\":true,\"mode\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"psram\":%s,\"freeHeap\":%u,\"flashState\":%d}",
+           "{\"online\":true,\"mode\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,\"psram\":%s,\"freeHeap\":%u,\"flashState\":%d,\"sensorPid\":\"0x%04x\",\"pixelFormat\":\"%s\"}",
            (WiFi.getMode() == WIFI_AP) ? "AP" : "STA",
            ip.toString().c_str(),
            (WiFi.getMode() == WIFI_AP) ? 0 : WiFi.RSSI(),
            psramFound() ? "true" : "false",
            ESP.getFreeHeap(),
-           digitalRead(FLASH_LED_PIN));
+           digitalRead(FLASH_LED_PIN),
+           s ? s->id.PID : 0,
+           hardware_jpeg ? "JPEG" : "RGB565->JPEG");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_send(req, json, strlen(json));
@@ -193,7 +244,6 @@ static esp_err_t flash_handler(httpd_req_t *req) {
 
 // Continuous MJPEG live stream handler (/stream)
 static esp_err_t stream_handler(httpd_req_t *req) {
-  camera_fb_t *fb = NULL;
   esp_err_t res = ESP_OK;
   char part_buf[64];
 
@@ -206,15 +256,19 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "X-Framerate", "30");
 
   while (true) {
-    fb = esp_camera_fb_get();
-    if (!fb) {
+    uint8_t *jpgBuf = NULL;
+    size_t jpgLen = 0;
+    camera_fb_t *fb = NULL;
+    bool mustFree = false;
+
+    if (!acquireJpegFrame(&jpgBuf, &jpgLen, &fb, &mustFree)) {
       res = ESP_FAIL;
     } else {
-      size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, fb->len);
+      size_t hlen = snprintf(part_buf, sizeof(part_buf), STREAM_PART, (unsigned int)jpgLen);
       res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
       if (res == ESP_OK) res = httpd_resp_send_chunk(req, part_buf, hlen);
-      if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
-      esp_camera_fb_return(fb);
+      if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)jpgBuf, jpgLen);
+      releaseJpegFrame(jpgBuf, fb, mustFree);
     }
     if (res != ESP_OK) break;
   }
@@ -279,8 +333,40 @@ static void printConnectionBanner(IPAddress ip, const char* modeName) {
   Serial.println("========================================================\n");
 }
 
+static volatile int last_wifi_reason = -1;
+
+static void onWiFiEvent(arduino_event_id_t event, arduino_event_info_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    int r = info.wifi_sta_disconnected.reason;
+    if (r != last_wifi_reason) {
+      last_wifi_reason = r;
+      Serial.printf("\n[Wi-Fi] STA disconnected (reason=%d: 201=NO_AP_FOUND, 2/15/202=AUTH_FAIL)\n", r);
+    }
+  }
+}
+
 static bool setupWiFi() {
   WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  delay(100);
+  WiFi.setSleep(false); // Keep Wi-Fi radio awake for low-latency MJPEG streaming
+  WiFi.setAutoReconnect(true);
+  WiFi.onEvent(onWiFiEvent, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+  Serial.println("[Wi-Fi] Scanning nearby 2.4 GHz networks...");
+  int n = WiFi.scanNetworks(false, false);
+  if (n <= 0) {
+    Serial.printf("[Wi-Fi] Scan found %d networks (check antenna / USB 5V power!).\n", n);
+  } else {
+    Serial.printf("[Wi-Fi] Scan found %d network(s):\n", n);
+    for (int i = 0; i < n; i++) {
+      Serial.printf("  %2d: %-28s | %d dBm | ch %2d | enc=%d\n",
+                    i + 1, WiFi.SSID(i).c_str(), WiFi.RSSI(i), WiFi.channel(i), WiFi.encryptionType(i));
+    }
+  }
+  WiFi.scanDelete();
+
+  last_wifi_reason = -1;
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   Serial.printf("Connecting to Wi-Fi SSID '%s'...", WIFI_SSID);
 
@@ -319,6 +405,9 @@ void setup() {
   // Initialize flash illumination LED pin as OUTPUT and turn it off
   pinMode(FLASH_LED_PIN, OUTPUT);
   digitalWrite(FLASH_LED_PIN, LOW);
+
+  // Start Wi-Fi BEFORE camera DMA/XCLK so RF calibration & scan have zero XCLK/PSRAM interference
+  setupWiFi();
 
   // Configure camera parameters
   camera_config_t config = {};
@@ -362,32 +451,48 @@ void setup() {
     config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
   }
 
-  // Camera sensor initialization
+  // Camera sensor initialization (tries hardware JPEG first; falls back to RGB565 -> frame2jpg for non-JPEG sensors)
+  hardware_jpeg = true;
   esp_err_t err = esp_camera_init(&config);
+  if (err == ESP_ERR_NOT_SUPPORTED || err == ESP_ERR_CAMERA_NOT_SUPPORTED || err == ESP_ERR_CAMERA_FAILED_TO_SET_OUT_FORMAT) {
+    Serial.printf("[Camera] Hardware JPEG not supported on this sensor (0x%x). Retrying with RGB565 (10MHz XCLK) + software JPEG...\n", err);
+    esp_camera_deinit();
+    hardware_jpeg = false;
+    config.xclk_freq_hz = 10000000;
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.frame_size   = FRAMESIZE_QVGA;
+    config.jpeg_quality = 12;
+    config.fb_count     = 1;
+    config.fb_location  = psramFound() ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM;
+    config.grab_mode    = CAMERA_GRAB_WHEN_EMPTY;
+    err = esp_camera_init(&config);
+  }
+
   if (err != ESP_OK) {
     Serial.printf("[ERROR] esp_camera_init failed: 0x%x\n", err);
     Serial.println("Troubleshooting Checklist:");
-    Serial.println(" 1. Camera Sensor: Ensure OV2640 is connected (OV7670 is not supported).");
+    Serial.println(" 1. Camera Sensor: Check sensor PID/ribbon seating.");
     Serial.println(" 2. Ribbon Cable: Verify 24-pin ribbon is straight and locked in socket.");
     Serial.println(" 3. Power Supply: Ensure a 5V 2A power supply is connected.");
     return;
   }
 
-  // Optimize camera image settings for aquatic / underwater environments
+  // Optimize camera image settings for aquatic / underwater environments (guard nullable pointers across sensors)
   sensor_t *s = esp_camera_sensor_get();
   if (s != NULL) {
-    s->set_brightness(s, 1);     // Slight boost for dark underwater inspection
-    s->set_contrast(s, 1);       // Sharp edge contrast for subsea pipelines
-    s->set_saturation(s, 0);     // Balanced color saturation
-    s->set_whitebal(s, 1);       // Enable auto white balance
-    s->set_awb_gain(s, 1);       // Enable auto white balance gain
-    s->set_wb_mode(s, 0);        // Auto white balance mode
+    if (s->set_brightness) s->set_brightness(s, 1); // Slight boost for dark underwater inspection
+    if (s->set_contrast)   s->set_contrast(s, 1);   // Sharp edge contrast for subsea pipelines
+    if (s->set_saturation) s->set_saturation(s, 0); // Balanced color saturation
+    if (s->set_whitebal)   s->set_whitebal(s, 1);   // Enable auto white balance
+    if (s->set_awb_gain)   s->set_awb_gain(s, 1);   // Enable auto white balance gain
+    if (s->set_wb_mode)    s->set_wb_mode(s, 0);    // Auto white balance mode
   }
 
-  Serial.println("[Camera] OV2640 Initialized successfully.");
+  Serial.printf("[Camera] Initialized successfully (PID=0x%04x, mode=%s).\n",
+                s ? s->id.PID : 0,
+                hardware_jpeg ? "JPEG" : "RGB565->JPEG");
 
-  // Connect to Wi-Fi and start streaming servers
-  setupWiFi();
+  // Start HTTP & MJPEG streaming servers
   startCameraServers();
 }
 
