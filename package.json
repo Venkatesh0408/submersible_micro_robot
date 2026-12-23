@@ -13,6 +13,7 @@
     "test:auth": "tsx auth.test.ts",
     "test:camera": "tsx hardware/camera.test.ts",
     "test:motor": "tsx hardware/motor.test.ts",
+    "test:sensor": "tsx hardware/sensor.test.ts",
     "test:config": "tsx robot_config.test.ts"
   },
   "dependencies": {

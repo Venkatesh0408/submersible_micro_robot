@@ -7,7 +7,6 @@ import MapPanel from "../components/MapPanel";
 import ControlPanel from "../components/ControlPanel";
 
 import { useMission } from "../context/MissionContext";
-import MapMissionStatus from "../components/MapMissionStatus";
 
 import "../styles/RoutePlanner.css";
 
@@ -74,9 +73,6 @@ export default function RoutePlanner() {
 
                 <div className="route-left">
                     <MapPanel />
-                </div>
-                <div className="route-right">
-                    <MapMissionStatus />
                 </div>
 
                 

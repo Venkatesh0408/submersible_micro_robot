@@ -259,7 +259,8 @@ export default function MissionReportColumn() {
         padding: "20px",
         boxShadow: "0 0 25px rgba(18,211,224, .2)",
         border: "1px solid rgba(18,211,224, .3)",
-        alignSelf: "start",
+        height: "100%",
+        alignSelf: "stretch",
         display: "flex",
         flexDirection: "column",
         gap: "14px",
@@ -344,7 +345,7 @@ export default function MissionReportColumn() {
         </div>
 
         {/* FRONT TWO ACTION BUTTONS (View Details & Direct Download) */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginTop: "auto" }}>
           
           {/* OPTION 1: View Details Modal */}
           <button

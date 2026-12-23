@@ -24,8 +24,8 @@
  * - GET /p2stop        : Pair 2 Stop
  * - GET /allforward    : All Four Motors Forward
  * - GET /allreverse    : All Four Motors Reverse
- * - GET /left          : Differential Left Turn (Pair 1 Reverse + Pair 2 Forward)
- * - GET /right         : Differential Right Turn (Pair 1 Forward + Pair 2 Reverse)
+ * - GET /left          : Turn Left (Pair 2 Forward, Pair 1 Stop)
+ * - GET /right         : Turn Right (Pair 1 Forward, Pair 2 Stop)
  * - GET /stop          : Emergency / All Motors Stop
  * ============================================================================
  */
@@ -76,8 +76,8 @@ void pair2Stop()    { setPairPins(IN3, IN4, false, false); pair2State = "STOP"; 
 
 void allForward()   { pair1Forward(); pair2Forward(); }
 void allReverse()   { pair1Reverse(); pair2Reverse(); }
-void turnLeft()     { pair1Reverse(); pair2Forward(); }
-void turnRight()    { pair1Forward(); pair2Reverse(); }
+void turnLeft()     { pair1Stop();    pair2Forward(); }
+void turnRight()    { pair1Forward(); pair2Stop();    }
 void stopAll()      { pair1Stop();    pair2Stop(); }
 
 void sendCorsHeaders() {

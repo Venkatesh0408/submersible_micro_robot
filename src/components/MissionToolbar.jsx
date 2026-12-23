@@ -58,10 +58,12 @@ export default function MissionToolbar() {
         pair1: "STOP",
         pair2: "STOP",
         lastCommand: "Ready to control motors",
+        lastLatencyMs: null,
         lastError: null
     });
     const [driveMotorsWithDpad, setDriveMotorsWithDpad] = useState(true);
-    const [motorBusy, setMotorBusy] = useState(false);
+    const [holdToDrive, setHoldToDrive] = useState(true);
+    const lastMotorToastAtRef = useRef(0);
     const [editingMotorIp, setEditingMotorIp] = useState(false);
     const editingMotorIpRef = useRef(false);
     editingMotorIpRef.current = editingMotorIp;
@@ -88,6 +90,7 @@ export default function MissionToolbar() {
                     pair1: res.pair1 || prev.pair1,
                     pair2: res.pair2 || prev.pair2,
                     lastCommand: res.lastCommand || prev.lastCommand,
+                    lastLatencyMs: res.lastLatencyMs ?? prev.lastLatencyMs,
                     lastError: res.lastError || null
                 }));
                 if (res.targetHost && !editingMotorIpRef.current) {
@@ -130,37 +133,35 @@ export default function MissionToolbar() {
 
         syncHw();
         const timer = setInterval(syncHw, 5000);
+        const onDeviceConfig = () => refreshNodeMcuStatus(false);
+        window.addEventListener("vsty:device-config-updated", onDeviceConfig);
         return () => {
             isMounted = false;
             clearInterval(timer);
+            window.removeEventListener("vsty:device-config-updated", onDeviceConfig);
         };
     }, [refreshNodeMcuStatus]);
 
     const sendMotorCommand = useCallback(async (command, { silent = false } = {}) => {
-        setMotorBusy(true);
-        try {
-            const res = await sendNodeMcuMotorCommand(command);
-            if (res) {
-                setMotorState((prev) => ({
-                    ...prev,
-                    online: Boolean(res.success),
-                    mode: res.mode || prev.mode,
-                    targetHost: res.targetHost || prev.targetHost,
-                    pair1: res.pair1 || prev.pair1,
-                    pair2: res.pair2 || prev.pair2,
-                    lastCommand: res.responseText || res.message || prev.lastCommand,
-                    lastError: res.success ? null : (res.message || "Connection Error")
-                }));
-                if (!res.success && !silent) {
-                    toast.warning(res.message || "NodeMCU motor controller unreachable");
-                }
-            } else if (!silent) {
-                toast.warning("Motor command failed — sign in as operator/admin or check NodeMCU Wi-Fi");
+        const res = await sendNodeMcuMotorCommand(command);
+        if (res) {
+            setMotorState((prev) => ({
+                ...prev,
+                online: Boolean(res.success),
+                mode: res.mode || prev.mode,
+                targetHost: res.targetHost || prev.targetHost,
+                pair1: res.pair1 || prev.pair1,
+                pair2: res.pair2 || prev.pair2,
+                lastCommand: res.responseText || res.message || prev.lastCommand,
+                lastError: res.success ? null : (res.message || "Connection Error")
+            }));
+            if (!res.success && !silent) {
+                toast.warning(res.message || "NodeMCU motor controller unreachable");
             }
-            return res;
-        } finally {
-            setMotorBusy(false);
+        } else if (!silent) {
+            toast.warning("Motor command failed — sign in as operator/admin or check NodeMCU Wi-Fi");
         }
+        return res;
     }, []);
 
     const handleSaveMotorIp = async (e) => {
@@ -174,6 +175,7 @@ export default function MissionToolbar() {
                 lastError: null
             }));
             toast.success(`NodeMCU target set to ${res.targetHost || motorIpDraft}`);
+            window.dispatchEvent(new CustomEvent("vsty:device-config-updated"));
             refreshNodeMcuStatus(false);
         } else {
             toast.error(res?.message || "Invalid private LAN IP (e.g. 192.168.4.1)");
@@ -202,7 +204,10 @@ export default function MissionToolbar() {
     function stopHandler() {
         stopMission();
         setMovementStatus("STOPPED");
-        toast.info("Mission stopped");
+        if (driveMotorsWithDpad) {
+            sendMotorCommand("stop", { silent: true });
+        }
+        toast.info("Mission stopped — stop command sent to motors");
     }
 
     function homeHandler() {
@@ -247,7 +252,12 @@ export default function MissionToolbar() {
         manualMove(dir);
         if (driveMotorsWithDpad) {
             const cmd = dir === "up" ? "allforward" : dir === "down" ? "allreverse" : dir;
-            sendMotorCommand(cmd, { silent: true });
+            sendMotorCommand(cmd, { silent: true }).then((res) => {
+                if (!res?.success && Date.now() - lastMotorToastAtRef.current > 5000) {
+                    lastMotorToastAtRef.current = Date.now();
+                    toast.warning(res?.message || "NodeMCU motor controller unreachable — check Wi-Fi or run the Gateway Command");
+                }
+            });
         }
         moveIntervalRef.current = setInterval(() => {
             manualMove(dir);
@@ -266,10 +276,10 @@ export default function MissionToolbar() {
         setMovementStatus((prev) =>
             prev !== "SURVEYING" && prev !== "EMERGENCY STOP" ? "IDLE" : prev
         );
-        if (wasMoving && driveMotorsWithDpad) {
+        if (wasMoving && driveMotorsWithDpad && holdToDrive) {
             sendMotorCommand("stop", { silent: true });
         }
-    }, [driveMotorsWithDpad, sendMotorCommand]);
+    }, [driveMotorsWithDpad, holdToDrive, sendMotorCommand]);
 
     // Keep latest callbacks in refs so keyboard/window safety listeners never reset mid-hold
     const startMovingRef = useRef(startMoving);
@@ -437,6 +447,8 @@ export default function MissionToolbar() {
             border: "1px solid rgba(18, 211, 224, 0.3)",
             borderRadius: "20px",
             padding: "18px",
+            margin: 0,
+            height: "100%",
             display: "flex",
             flexDirection: "column",
             gap: "14px",
@@ -510,7 +522,7 @@ export default function MissionToolbar() {
                         onPointerUp={() => stopMoving("up")}
                         onPointerCancel={() => stopMoving("up")}
                         onPointerLeave={() => { if (activeDirRef.current === "up") stopMoving("up"); }}
-                        title="Move Forward (W / ArrowUp)"
+                        title="Forward (W / ArrowUp) — Both Sides Forward"
                     >
                         ▲
                     </button>
@@ -521,7 +533,7 @@ export default function MissionToolbar() {
                         onPointerUp={() => stopMoving("left")}
                         onPointerCancel={() => stopMoving("left")}
                         onPointerLeave={() => { if (activeDirRef.current === "left") stopMoving("left"); }}
-                        title="Turn Left (A / ArrowLeft)"
+                        title="Left (A / ArrowLeft) — Pair 2 Runs"
                     >
                         ◀
                     </button>
@@ -531,7 +543,7 @@ export default function MissionToolbar() {
                         onPointerUp={() => stopMoving("down")}
                         onPointerCancel={() => stopMoving("down")}
                         onPointerLeave={() => { if (activeDirRef.current === "down") stopMoving("down"); }}
-                        title="Move Reverse (S / ArrowDown)"
+                        title="Backward (S / ArrowDown) — All 4 Motors Reverse"
                     >
                         ▼
                     </button>
@@ -541,7 +553,7 @@ export default function MissionToolbar() {
                         onPointerUp={() => stopMoving("right")}
                         onPointerCancel={() => stopMoving("right")}
                         onPointerLeave={() => { if (activeDirRef.current === "right") stopMoving("right"); }}
-                        title="Turn Right (D / ArrowRight)"
+                        title="Right (D / ArrowRight) — Pair 1 Runs"
                     >
                         ▶
                     </button>
@@ -622,6 +634,11 @@ export default function MissionToolbar() {
                         }}>
                             {motorState.online ? `ONLINE (${motorState.mode})` : `OFFLINE (${motorState.mode})`}
                         </span>
+                        {motorState.lastLatencyMs !== null && (
+                            <span style={{ fontSize: "10.5px", color: "#94a3b8", fontFamily: "monospace" }}>
+                                {motorState.lastLatencyMs} ms
+                            </span>
+                        )}
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
@@ -640,6 +657,15 @@ export default function MissionToolbar() {
                             />
                             D-Pad Drives Motors
                         </label>
+
+                        <button
+                            type="button"
+                            onClick={() => setHoldToDrive((v) => !v)}
+                            style={miniChipBtn}
+                            title="Hold mode stops motors on release; Latch keeps them running until Stop or Space E-Stop"
+                        >
+                            {holdToDrive ? "Hold" : "Latch"}
+                        </button>
 
                         <span style={{ fontSize: "11px", color: "#38bdf8", fontFamily: "monospace" }}>
                             {motorState.targetHost}
@@ -666,7 +692,7 @@ export default function MissionToolbar() {
                 </div>
 
                 {editingMotorIp && (
-                    <form onSubmit={handleSaveMotorIp} style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                    <form onSubmit={handleSaveMotorIp} style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
                         <input
                             type="text"
                             value={motorIpDraft}
@@ -674,6 +700,7 @@ export default function MissionToolbar() {
                             placeholder="192.168.4.1"
                             style={{
                                 flex: 1,
+                                minWidth: "130px",
                                 background: "#080e1a",
                                 border: "1px solid rgba(56, 189, 248, 0.4)",
                                 borderRadius: "6px",
@@ -683,62 +710,20 @@ export default function MissionToolbar() {
                                 fontFamily: "monospace"
                             }}
                         />
+                        <button
+                            type="button"
+                            onClick={() => setMotorIpDraft("192.168.4.1")}
+                            style={miniChipBtn}
+                        >
+                            AP: 192.168.4.1
+                        </button>
                         <button type="submit" style={{ ...miniChipBtn, background: "#0284c7", color: "#fff", borderColor: "#38bdf8" }}>
                             Save Target
                         </button>
                     </form>
                 )}
 
-                <div style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
-                    gap: "8px"
-                }}>
-                    {NODEMCU_MOTOR_GROUPS.map((group) => {
-                        const groupStatus = group.stateKey === "all"
-                            ? (motorState.pair1 === motorState.pair2 ? motorState.pair1 : "MIXED")
-                            : motorState[group.stateKey];
-                        return (
-                            <div
-                                key={group.id}
-                                style={{
-                                    background: "#080e1a",
-                                    border: "1px solid rgba(34, 211, 238, 0.16)",
-                                    borderRadius: "10px",
-                                    padding: "9px",
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: "7px"
-                                }}
-                            >
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                                    <span style={{ fontSize: "11px", fontWeight: 700, color: "#cbd5e1" }}>
-                                        {group.title}
-                                    </span>
-                                    <span style={{ fontSize: "10px", fontWeight: 700, color: "#38bdf8", fontFamily: "monospace" }}>
-                                        {groupStatus}
-                                    </span>
-                                </div>
-                                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "5px" }}>
-                                    {group.buttons.map((btn) => {
-                                        const isActive = groupStatus === btn.matchState;
-                                        return (
-                                            <button
-                                                key={btn.command}
-                                                type="button"
-                                                disabled={motorBusy}
-                                                onClick={() => sendMotorCommand(btn.command)}
-                                                style={motorGroupBtn(btn.tone, isActive)}
-                                            >
-                                                {btn.label}
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-                            </div>
-                        );
-                    })}
-                </div>
+                <ThrusterSchematic pair1={motorState.pair1} pair2={motorState.pair2} />
 
                 <div style={{
                     fontSize: "11.5px",
@@ -932,61 +917,44 @@ export default function MissionToolbar() {
     );
 }
 
-const NODEMCU_MOTOR_GROUPS = [
-    {
-        id: "pair1",
-        title: "PAIR 1 (M1 & M2)",
-        stateKey: "pair1",
-        buttons: [
-            { command: "p1forward", label: "FWD", tone: "forward", matchState: "FORWARD" },
-            { command: "p1reverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
-            { command: "p1stop", label: "STOP", tone: "stop", matchState: "STOP" }
-        ]
-    },
-    {
-        id: "pair2",
-        title: "PAIR 2 (M3 & M4)",
-        stateKey: "pair2",
-        buttons: [
-            { command: "p2forward", label: "FWD", tone: "forward", matchState: "FORWARD" },
-            { command: "p2reverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
-            { command: "p2stop", label: "STOP", tone: "stop", matchState: "STOP" }
-        ]
-    },
-    {
-        id: "all",
-        title: "ALL 4 MOTORS",
-        stateKey: "all",
-        buttons: [
-            { command: "allforward", label: "FWD", tone: "all", matchState: "FORWARD" },
-            { command: "allreverse", label: "REV", tone: "reverse", matchState: "REVERSE" },
-            { command: "stop", label: "STOP", tone: "stop", matchState: "STOP" }
-        ]
-    }
-];
-
-const MOTOR_TONE_COLORS = {
-    forward: "#16a34a",
-    all: "#2563eb",
-    reverse: "#dc2626",
-    stop: "#475569"
-};
-
-const motorGroupBtn = (tone, isActive) => {
-    const base = MOTOR_TONE_COLORS[tone] || "#475569";
-    return {
-        padding: "7px 4px",
-        borderRadius: "7px",
-        border: isActive ? "2px solid #e2e8f0" : `1px solid ${base}`,
-        background: isActive ? base : `${base}44`,
-        color: "#ffffff",
-        fontSize: "10.5px",
-        fontWeight: 700,
-        cursor: "pointer",
-        boxShadow: isActive ? `0 0 10px ${base}99` : "none",
-        transition: "all 0.12s ease"
-    };
-};
+function ThrusterSchematic({ pair1, pair2 }) {
+    const colorFor = (dir) => (dir === "FORWARD" ? "#4ade80" : dir === "REVERSE" ? "#f87171" : "#475569");
+    const arrowFor = (dir) => (dir === "FORWARD" ? "▲" : dir === "REVERSE" ? "▼" : "●");
+    const c1 = colorFor(pair1);
+    const c2 = colorFor(pair2);
+    return (
+        <div style={{
+            background: "#060b16",
+            border: "1px solid rgba(34, 211, 238, 0.14)",
+            borderRadius: "10px",
+            padding: "8px 12px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "10px",
+            flexWrap: "wrap"
+        }}>
+            <span style={{ fontSize: "11px", color: "#94a3b8", fontWeight: 600 }}>
+                4-Thruster Pod Status
+            </span>
+            <svg viewBox="0 0 220 56" style={{ width: "220px", height: "48px", maxWidth: "100%" }} role="img" aria-label={`Pair 1 ${pair1}, Pair 2 ${pair2}`}>
+                <rect x="64" y="10" width="92" height="36" rx="14" fill="#0f172a" stroke="#22d3ee" strokeOpacity="0.45" strokeWidth="1.5" />
+                <text x="110" y="32" textAnchor="middle" fill="#cbd5e1" fontSize="10" fontWeight="700">VSTY ROV</text>
+                <rect x="16" y="8" width="38" height="17" rx="5" fill={`${c1}22`} stroke={c1} strokeWidth="1.4" />
+                <text x="35" y="20" textAnchor="middle" fill={c1} fontSize="9" fontWeight="700">{arrowFor(pair1)} M1</text>
+                <rect x="16" y="31" width="38" height="17" rx="5" fill={`${c1}22`} stroke={c1} strokeWidth="1.4" />
+                <text x="35" y="43" textAnchor="middle" fill={c1} fontSize="9" fontWeight="700">{arrowFor(pair1)} M2</text>
+                <rect x="166" y="8" width="38" height="17" rx="5" fill={`${c2}22`} stroke={c2} strokeWidth="1.4" />
+                <text x="185" y="20" textAnchor="middle" fill={c2} fontSize="9" fontWeight="700">{arrowFor(pair2)} M3</text>
+                <rect x="166" y="31" width="38" height="17" rx="5" fill={`${c2}22`} stroke={c2} strokeWidth="1.4" />
+                <text x="185" y="43" textAnchor="middle" fill={c2} fontSize="9" fontWeight="700">{arrowFor(pair2)} M4</text>
+            </svg>
+            <span style={{ fontSize: "10.5px", fontFamily: "monospace", color: "#cbd5e1" }}>
+                P1:<b style={{ color: c1 }}> {pair1}</b> · P2:<b style={{ color: c2 }}> {pair2}</b>
+            </span>
+        </div>
+    );
+}
 
 const miniChipBtn = {
     display: "inline-flex",

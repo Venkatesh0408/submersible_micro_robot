@@ -172,18 +172,18 @@ async function main() {
 
     const turnLeft = await service.executeCommand("left", false);
     assert.equal(turnLeft.success, true);
-    assert.equal(turnLeft.pair1, "REVERSE");
+    assert.equal(turnLeft.pair1, "STOP");
     assert.equal(turnLeft.pair2, "FORWARD");
-    assert.ok(receivedPaths.includes("/p1reverse"));
+    assert.ok(receivedPaths.includes("/p1stop"));
     assert.ok(receivedPaths.includes("/p2forward"));
 
     receivedPaths.length = 0;
     const turnRight = await service.executeCommand("right", false);
     assert.equal(turnRight.success, true);
     assert.equal(turnRight.pair1, "FORWARD");
-    assert.equal(turnRight.pair2, "REVERSE");
+    assert.equal(turnRight.pair2, "STOP");
     assert.ok(receivedPaths.includes("/p1forward"));
-    assert.ok(receivedPaths.includes("/p2reverse"));
+    assert.ok(receivedPaths.includes("/p2stop"));
   });
 
   console.log("\n3. Cloud Relay Queue & Gateway Polling:");

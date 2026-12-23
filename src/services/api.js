@@ -280,6 +280,28 @@ export async function updateNodeMcuMotorConfig(ipOrUrl) {
 }
 
 // ======================================================
+// LIVE SENSOR ESP (/api/sensors/live/*)
+// ======================================================
+
+export async function getLiveSensorStatus(quick = false) {
+    return await safeFetchJson(`${BASE_URL}/api/sensors/live/status?quick=${quick ? "true" : "false"}`, {
+        timeoutMs: 5000
+    });
+}
+
+export async function updateLiveSensorConfig(ipOrUrl, path = "") {
+    const trimmed = String(ipOrUrl || "").trim();
+    const body = /^https?:\/\//i.test(trimmed)
+        ? { targetUrl: trimmed, path: String(path || "").trim() }
+        : { ip: trimmed, path: String(path || "").trim() };
+    return await safeFetchJson(`${BASE_URL}/api/sensors/live/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+    });
+}
+
+// ======================================================
 // SENSOR
 // ======================================================
 

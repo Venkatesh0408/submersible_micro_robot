@@ -1,12 +1,11 @@
 import { useEffect, useState, useRef } from "react";
 import { useMission } from "../context/MissionContext";
 import {
-  WifiOff, Wifi, Camera, Video, CheckCircle, AlertTriangle, AlertCircle, Clock,
-  Loader2, X, Maximize2, Minimize2, ZoomIn, Eye, Crosshair, Download, Settings, Save, RefreshCw, Copy
+  WifiOff, Wifi, Camera, Video, CheckCircle, AlertTriangle,
+  Loader2, X, Maximize2, Minimize2, ZoomIn, Eye, Crosshair, Download, RefreshCw
 } from "lucide-react";
 import {
-  fetchMedia, captureEspSnapshot, getCameraStatus,
-  getRobotConfig, saveRobotConfig, testCameraConnection
+  fetchMedia, captureEspSnapshot, getCameraStatus
 } from "../services/api";
 import "../styles/Camera.css";
 
@@ -36,18 +35,7 @@ export default function CameraPanel() {
   const [fps, setFps] = useState(0);
   const [resolution] = useState("VGA 640x480");
 
-  // Camera connection & configuration states
-  const [cameraIp, setCameraIp] = useState("");
-  const [streamPort, setStreamPort] = useState(81);
-  const [capturePort, setCapturePort] = useState(80);
-  const [streamPath, setStreamPath] = useState("/stream");
-  const [capturePath, setCapturePath] = useState("/capture");
-  const [connectionMode, setConnectionMode] = useState("LOCAL_GATEWAY");
-  const [showConfigDrawer, setShowConfigDrawer] = useState(false);
-  const [isSavingConfig, setIsSavingConfig] = useState(false);
-  const [isTestingConnection, setIsTestingConnection] = useState(false);
-  const [connectionState, setConnectionState] = useState("Disconnected"); // "Connected" | "Connecting" | "Disconnected" | "Invalid IP" | "Connection timeout"
-  const [connectionMessage, setConnectionMessage] = useState("");
+  // Camera stream state (IP, ports, and paths are managed in 3-ESP Device Hub above)
   const [streamKey, setStreamKey] = useState(0);
   const [streamRetryCount, setStreamRetryCount] = useState(0);
 
@@ -74,36 +62,7 @@ export default function CameraPanel() {
   // Same-origin stream endpoint proxied by backend
   const streamUrl = "/api/camera/stream";
 
-  // 1. Load user's saved robot & camera configuration from database on mount
-  useEffect(() => {
-    let isMounted = true;
-    const loadSavedConfig = async () => {
-      try {
-        const res = await getRobotConfig();
-        if (isMounted && res?.success && res?.config) {
-          const cfg = res.config;
-          if (cfg.cameraIp) setCameraIp(cfg.cameraIp);
-          if (cfg.streamPort) setStreamPort(cfg.streamPort);
-          if (cfg.capturePort) setCapturePort(cfg.capturePort);
-          if (cfg.streamPath) setStreamPath(cfg.streamPath);
-          if (cfg.capturePath) setCapturePath(cfg.capturePath);
-          if (cfg.connectionMode) setConnectionMode(cfg.connectionMode);
-
-          if (cfg.isVerified && cfg.cameraIp) {
-            setConnectionState("Connected");
-            setEspConnected(true);
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to load saved robot config:", err);
-      }
-    };
-
-    loadSavedConfig();
-    return () => { isMounted = false; };
-  }, []);
-
-  // 2. Background camera status sync with backend
+  // 1. Background camera status sync with backend (updates immediately when 3-ESP Device Hub saves)
   useEffect(() => {
     let isMounted = true;
     const syncStatus = async () => {
@@ -114,15 +73,6 @@ export default function CameraPanel() {
           setEspConnected(isOnline);
           setEspLatency(res.status.latencyMs ?? null);
           setFps(Number(res.status.fps) || 0);
-          if (isOnline) {
-            setConnectionState("Connected");
-            setConnectionMessage(res.status.message || "ESP32-CAM stream is reachable.");
-          } else {
-            setConnectionState("Disconnected");
-            setConnectionMessage(res.status.isCloudEnvironment
-              ? "Waiting for the VSTY Camera Gateway on your laptop. Start the gateway to send live frames to Render."
-              : "ESP32-CAM is not reachable. Check its Wi-Fi connection and camera address.");
-          }
         }
       } catch (err) {
         if (isMounted) {
@@ -132,11 +82,18 @@ export default function CameraPanel() {
       }
     };
 
+    const onDeviceConfig = () => {
+      syncStatus();
+      setStreamKey((k) => k + 1);
+    };
+
     syncStatus();
     const timer = setInterval(syncStatus, 5000);
+    window.addEventListener("vsty:device-config-updated", onDeviceConfig);
     return () => {
       isMounted = false;
       clearInterval(timer);
+      window.removeEventListener("vsty:device-config-updated", onDeviceConfig);
     };
   }, []);
 
@@ -159,158 +116,6 @@ export default function CameraPanel() {
   useEffect(() => {
     loadRecentMedia();
   }, []);
-
-  // Automatically sanitize camera input: extracts clean IP, port, and path if user pasted a full URL
-  const handleIpChange = (val) => {
-    let raw = val.trim();
-    if (raw.startsWith("http://") || raw.startsWith("https://")) {
-      try {
-        const u = new URL(raw);
-        setCameraIp(u.hostname);
-        if (u.port) {
-          const p = Number(u.port);
-          if (p >= 1 && p <= 65535) {
-            setStreamPort(p);
-            setCapturePort(p);
-            if (p === 8080) {
-              setStreamPath("/video");
-              setCapturePath("/shot.jpg");
-            }
-          }
-        }
-        if (u.pathname && u.pathname !== "/") {
-          setStreamPath(u.pathname);
-        }
-        return;
-      } catch {
-        raw = raw.replace(/^https?:\/\//i, "");
-      }
-    }
-    if (raw.includes(":")) {
-      const parts = raw.split(":");
-      const hostPart = parts[0].trim();
-      const portPart = parts[1].split("/")[0].trim();
-      const p = Number(portPart);
-      if (p >= 1 && p <= 65535) {
-        setStreamPort(p);
-        setCapturePort(p);
-        if (p === 8080) {
-          setStreamPath("/video");
-          setCapturePath("/shot.jpg");
-        }
-      }
-      setCameraIp(hostPart);
-      return;
-    }
-    setCameraIp(val);
-  };
-
-  // Save camera configuration permanently in database for authenticated user
-  const handleSaveConfig = async () => {
-    setIsSavingConfig(true);
-    setStatusNotice("Saving camera configuration to database...");
-    try {
-      const res = await saveRobotConfig({
-        cameraIp,
-        streamPort: Number(streamPort) || 81,
-        capturePort: Number(capturePort) || 80,
-        streamPath: streamPath || "/stream",
-        capturePath: capturePath || "/capture",
-        connectionMode,
-      });
-
-      if (res?.success) {
-        setStatusNotice("Camera configuration saved permanently!");
-        setConnectionMessage(cameraIp ? `Target saved: ${cameraIp}:${streamPort}` : "Saved (No IP configured)");
-        setTimeout(() => setStatusNotice(""), 4000);
-      } else {
-        setStatusNotice(res?.message || "Failed to save configuration.");
-        if (res?.status) setConnectionState(res.status);
-      }
-    } catch (err) {
-      setStatusNotice("Save error: " + (err?.message || "network failure"));
-    } finally {
-      setIsSavingConfig(false);
-    }
-  };
-
-  // Test live connection to ESP32-CAM: validates response, checks latency, and verifies JPEG frames
-  const handleTestConnection = async () => {
-    setIsTestingConnection(true);
-    setConnectionState("Connecting");
-    setConnectionMessage("Probing ESP32-CAM stream and validating JPEG frames...");
-
-    try {
-      const cloudStatus = await getCameraStatus(true);
-      if (cloudStatus?.status?.isCloudEnvironment) {
-        const relayOnline = Boolean(cloudStatus.status.online);
-        setEspConnected(relayOnline);
-        setFps(Number(cloudStatus.status.fps) || 0);
-        if (relayOnline) {
-          setConnectionState("Connected");
-          setEspLatency(null);
-          setConnectionMessage("Laptop gateway is relaying verified camera frames to Render.");
-          setStatusNotice("Live camera relay verified!");
-          setStreamKey(k => k + 1);
-        } else {
-          setConnectionState("Disconnected");
-          setConnectionMessage("Render is ready, but no frames are arriving. Start the VSTY Camera Gateway on your laptop.");
-        }
-        return;
-      }
-
-      const res = await testCameraConnection({
-        cameraIp,
-        streamPort: Number(streamPort) || 81,
-        capturePort: Number(capturePort) || 80,
-        streamPath: streamPath || "/stream",
-        capturePath: capturePath || "/capture",
-      });
-
-      if (res?.success && res?.status === "Connected") {
-        setConnectionState("Connected");
-        setEspConnected(true);
-        setEspLatency(res.latencyMs ?? null);
-        setConnectionMessage(res.message || "ESP32-CAM verified successfully. Valid JPEG stream received.");
-        setStatusNotice("Connection verified! Live feed active.");
-        setStreamKey(k => k + 1);
-        setTimeout(() => setStatusNotice(""), 4000);
-      } else {
-        const state = res?.status || "Disconnected";
-        setConnectionState(state);
-        setEspConnected(false);
-        setEspLatency(null);
-        setConnectionMessage(res?.message || "Unable to reach camera at specified address.");
-      }
-    } catch (err) {
-      setConnectionState("Disconnected");
-      setEspConnected(false);
-      setConnectionMessage("Test failed: " + (err?.message || "Network error"));
-    } finally {
-      setIsTestingConnection(false);
-    }
-  };
-
-  // Copy the signed-in operator token for the laptop gateway. Never log or display the token.
-  const handleCopyGatewayToken = async () => {
-    let token = null;
-    try {
-      token = localStorage.getItem("token");
-    } catch {
-      token = null;
-    }
-    if (!token || token.startsWith("guest-")) {
-      setStatusNotice("Operator login required: Sign in with your operator account before copying a gateway token.");
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(token);
-      setStatusNotice("Gateway token copied. Paste it into PowerShell as VSTY_AUTH_TOKEN. Keep it private.");
-      setTimeout(() => setStatusNotice(""), 6000);
-    } catch {
-      setStatusNotice("Clipboard access was blocked. Use browser DevTools to copy your login token.");
-    }
-  };
 
   // Interactive Live Snapshot Capture with Shutter Flash
   const handleCaptureSnapshot = async () => {
@@ -491,49 +296,6 @@ export default function CameraPanel() {
     setRadarTarget({ x, y, range: rangeM, bearing: bearingDeg });
   };
 
-  // Helper badge color & icon for the 5 connection states
-  const getStatusBadge = () => {
-    switch (connectionState) {
-      case "Connected":
-        return {
-          bg: "#15803d",
-          color: "#ffffff",
-          icon: <CheckCircle size={14} className="text-white" />,
-          label: "Connected",
-        };
-      case "Connecting":
-        return {
-          bg: "#b45309",
-          color: "#ffffff",
-          icon: <Loader2 size={14} className="animate-spin text-white" />,
-          label: "Connecting...",
-        };
-      case "Connection timeout":
-        return {
-          bg: "#c2410c",
-          color: "#ffffff",
-          icon: <Clock size={14} className="text-white" />,
-          label: "Connection timeout",
-        };
-      case "Invalid IP":
-        return {
-          bg: "#b91c1c",
-          color: "#ffffff",
-          icon: <AlertCircle size={14} className="text-white" />,
-          label: "Invalid IP",
-        };
-      default:
-        return {
-          bg: "#334155",
-          color: "#cbd5e1",
-          icon: <WifiOff size={14} className="text-slate-300" />,
-          label: "Disconnected",
-        };
-    }
-  };
-
-  const statusBadge = getStatusBadge();
-
   return (
     <div className="map-card camera-card" style={{
       background: "#0e1524",
@@ -543,7 +305,11 @@ export default function CameraPanel() {
       border: "1px solid rgba(18,211,224, .3)",
       display: "flex",
       flexDirection: "column",
-      gap: "14px"
+      gap: "14px",
+      minHeight: 0,
+      height: "100%",
+      margin: 0,
+      textAlign: "left"
     }}>
 
       {/* Header matching MapPanel */}
@@ -615,329 +381,14 @@ export default function CameraPanel() {
         </div>
       </div>
 
-      {/* ========================================================== */}
-      {/* DYNAMIC ESP32-CAM HARDWARE CONFIGURATION & CONNECTION PANEL */}
-      {/* ========================================================== */}
-      <div style={{
-        background: "rgba(11, 20, 36, 0.9)",
-        border: "1px solid rgba(34, 211, 238, 0.3)",
-        borderRadius: "14px",
-        padding: "14px 16px",
-        display: "flex",
-        flexDirection: "column",
-        gap: "10px",
-        boxShadow: "inset 0 1px 0 rgba(255,255,255,0.05)"
-      }}>
-        {/* Main IP Config Bar */}
-        <div style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "10px",
-          flexWrap: "wrap",
-          justifyContent: "space-between"
-        }}>
-          {/* IP Input with icon */}
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: 2, minWidth: "240px" }}>
-            <span style={{ fontSize: "12px", color: "#93a1bc", fontWeight: 700, whiteSpace: "nowrap" }}>
-              CAM IP:
-            </span>
-            <input
-              type="text"
-              placeholder="e.g. 192.168.1.184, 10.41.235.60"
-              value={cameraIp}
-              onChange={(e) => handleIpChange(e.target.value)}
-              onBlur={(e) => handleIpChange(e.target.value)}
-              style={{
-                flex: 1,
-                padding: "8px 12px",
-                borderRadius: "8px",
-                border: "1px solid rgba(34, 211, 238, 0.4)",
-                background: "#16203a",
-                color: "#22d3ee",
-                fontFamily: "monospace",
-                fontSize: "13px",
-                fontWeight: 600,
-                outline: "none"
-              }}
-            />
-          </div>
-
-          {/* Connection Status Badge (5 states) */}
-          <div style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-            padding: "6px 12px",
-            borderRadius: "999px",
-            background: statusBadge.bg,
-            color: statusBadge.color,
-            fontSize: "11.5px",
-            fontWeight: 700,
-            boxShadow: "0 2px 8px rgba(0,0,0,0.3)"
-          }}>
-            {statusBadge.icon}
-            <span>{statusBadge.label}</span>
-          </div>
-
-          {/* Action Buttons: Test, Save, Advanced */}
-          <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-            <button
-              onClick={handleTestConnection}
-              disabled={isTestingConnection}
-              title="Verify camera stream, check reachability, and validate JPEG frames"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                padding: "8px 14px",
-                borderRadius: "8px",
-                border: "1px solid #22d3ee",
-                background: "linear-gradient(135deg, rgba(34,211,238,0.25), rgba(14,116,144,0.4))",
-                color: "#22d3ee",
-                fontWeight: 700,
-                fontSize: "12px",
-                cursor: isTestingConnection ? "not-allowed" : "pointer",
-                transition: "all 0.2s ease"
-              }}
-            >
-              {isTestingConnection ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-              Test Connection
-            </button>
-
-            <button
-              onClick={handleCopyGatewayToken}
-              title="Copy your private login token for the laptop camera gateway. Treat it like a password."
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                padding: "8px 12px",
-                borderRadius: "8px",
-                border: "1px solid rgba(148,163,184,0.45)",
-                background: "rgba(22,32,58,0.6)",
-                color: "#cbd5e1",
-                fontWeight: 700,
-                fontSize: "12px",
-                cursor: "pointer"
-              }}
-            >
-              <Copy size={13} /> Copy Gateway Token
-            </button>
-
-            <button
-              onClick={handleSaveConfig}
-              disabled={isSavingConfig}
-              title="Save camera configuration permanently in database for this operator"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-                padding: "8px 14px",
-                borderRadius: "8px",
-                border: "1px solid rgba(34,197,94,0.6)",
-                background: "linear-gradient(135deg, rgba(34,197,94,0.2), rgba(21,128,61,0.4))",
-                color: "#4ade80",
-                fontWeight: 700,
-                fontSize: "12px",
-                cursor: isSavingConfig ? "not-allowed" : "pointer",
-                transition: "all 0.2s ease"
-              }}
-            >
-              {isSavingConfig ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
-              Save Config
-            </button>
-
-            <button
-              onClick={() => setShowConfigDrawer(!showConfigDrawer)}
-              title="Configure ports, paths, and connection mode"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "5px",
-                padding: "8px 10px",
-                borderRadius: "8px",
-                border: "1px solid rgba(255,255,255,0.15)",
-                background: showConfigDrawer ? "rgba(34,211,238,0.2)" : "rgba(22,32,58,0.6)",
-                color: showConfigDrawer ? "#22d3ee" : "#93a1bc",
-                fontWeight: 600,
-                fontSize: "12px",
-                cursor: "pointer"
-              }}
-            >
-              <Settings size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* Diagnostic Message / Error Banner */}
-        {connectionMessage && (
-          <div style={{
-            fontSize: "11.5px",
-            color: connectionState === "Connected" ? "#4ade80" : "#fca5a5",
-            background: connectionState === "Connected" ? "rgba(34,197,94,0.1)" : "rgba(239,68,68,0.1)",
-            border: `1px solid ${connectionState === "Connected" ? "rgba(34,197,94,0.3)" : "rgba(239,68,68,0.3)"}`,
-            borderRadius: "6px",
-            padding: "6px 10px",
-            display: "flex",
-            alignItems: "center",
-            gap: "8px"
-          }}>
-            {connectionState === "Connected" ? <CheckCircle size={13} /> : <AlertTriangle size={13} />}
-            <span>{connectionMessage}</span>
-          </div>
-        )}
-
-        {/* Expandable Advanced Settings (Ports, Paths & Mode) */}
-        {showConfigDrawer && (
-          <div style={{
-            borderTop: "1px solid rgba(34, 211, 238, 0.15)",
-            paddingTop: "10px",
-            display: "flex",
-            flexDirection: "column",
-            gap: "8px"
-          }}>
-            <div style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))",
-              gap: "8px"
-            }}>
-              <div>
-                <label style={{ fontSize: "10.5px", color: "#93a1bc", fontWeight: 600, display: "block", marginBottom: "3px" }}>
-                  STREAM PORT:
-                </label>
-                <input
-                  type="number"
-                  value={streamPort}
-                  onChange={(e) => setStreamPort(Number(e.target.value) || 81)}
-                  style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #1e293b", background: "#16203a", color: "white", fontSize: "12px", outline: "none" }}
-                />
-              </div>
-
-              <div>
-                <label style={{ fontSize: "10.5px", color: "#93a1bc", fontWeight: 600, display: "block", marginBottom: "3px" }}>
-                  STREAM PATH:
-                </label>
-                <input
-                  type="text"
-                  value={streamPath}
-                  onChange={(e) => setStreamPath(e.target.value)}
-                  style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #1e293b", background: "#16203a", color: "white", fontSize: "12px", outline: "none" }}
-                />
-              </div>
-
-              <div>
-                <label style={{ fontSize: "10.5px", color: "#93a1bc", fontWeight: 600, display: "block", marginBottom: "3px" }}>
-                  CAPTURE PORT:
-                </label>
-                <input
-                  type="number"
-                  value={capturePort}
-                  onChange={(e) => setCapturePort(Number(e.target.value) || 80)}
-                  style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #1e293b", background: "#16203a", color: "white", fontSize: "12px", outline: "none" }}
-                />
-              </div>
-
-              <div>
-                <label style={{ fontSize: "10.5px", color: "#93a1bc", fontWeight: 600, display: "block", marginBottom: "3px" }}>
-                  CAPTURE PATH:
-                </label>
-                <input
-                  type="text"
-                  value={capturePath}
-                  onChange={(e) => setCapturePath(e.target.value)}
-                  style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #1e293b", background: "#16203a", color: "white", fontSize: "12px", outline: "none" }}
-                />
-              </div>
-
-              <div>
-                <label style={{ fontSize: "10.5px", color: "#93a1bc", fontWeight: 600, display: "block", marginBottom: "3px" }}>
-                  CONNECTION MODE:
-                </label>
-                <select
-                  value={connectionMode}
-                  onChange={(e) => setConnectionMode(e.target.value)}
-                  style={{ width: "100%", padding: "6px 8px", borderRadius: "6px", border: "1px solid #1e293b", background: "#16203a", color: "#22d3ee", fontSize: "12px", outline: "none" }}
-                >
-                  <option value="LOCAL_GATEWAY">Local Gateway (Bench/LAN)</option>
-                  <option value="CLOUD_REMOTE">Cloud Remote (Render)</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Quick Camera Hardware Profile Presets */}
-            <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", padding: "4px 0" }}>
-              <span style={{ fontSize: "11px", color: "#64748b", fontWeight: 600 }}>Presets:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setStreamPort(81);
-                  setCapturePort(80);
-                  setStreamPath("/stream");
-                  setCapturePath("/capture");
-                }}
-                style={{
-                  padding: "4px 10px",
-                  fontSize: "11px",
-                  borderRadius: "6px",
-                  border: "1px solid rgba(14, 165, 233, 0.4)",
-                  background: "rgba(14, 165, 233, 0.12)",
-                  color: "#38bdf8",
-                  cursor: "pointer",
-                  fontWeight: 600
-                }}
-              >
-                ESP32-CAM (81/80, /stream)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setStreamPort(8080);
-                  setCapturePort(8080);
-                  setStreamPath("/video");
-                  setCapturePath("/shot.jpg");
-                }}
-                style={{
-                  padding: "4px 10px",
-                  fontSize: "11px",
-                  borderRadius: "6px",
-                  border: "1px solid rgba(16, 185, 129, 0.4)",
-                  background: "rgba(16, 185, 129, 0.12)",
-                  color: "#34d399",
-                  cursor: "pointer",
-                  fontWeight: 600
-                }}
-              >
-                Phone IP Webcam (8080, /video)
-              </button>
-            </div>
-
-            {/* Generated URLs Dynamic Preview */}
-            <div style={{
-              fontSize: "11px",
-              fontFamily: "monospace",
-              color: "#94a3b8",
-              background: "#070d18",
-              padding: "6px 10px",
-              borderRadius: "6px",
-              display: "flex",
-              flexWrap: "wrap",
-              gap: "12px"
-            }}>
-              <span>Live Stream: <b style={{ color: "#38bdf8" }}>{cameraIp ? `http://${cameraIp}:${streamPort}${streamPath}` : "Not configured"}</b></span>
-              <span>Snapshot: <b style={{ color: "#38bdf8" }}>{cameraIp ? `http://${cameraIp}:${capturePort}${capturePath}` : "Not configured"}</b></span>
-              <span>Proxy Endpoint: <b style={{ color: "#34d399" }}>/api/camera/stream</b></span>
-            </div>
-          </div>
-        )}
-      </div>
-
       {/* Main Interactive Video Viewport */}
       <div
         ref={viewportRef}
         style={{
           position: "relative",
           width: "100%",
-          height: "440px",
+          flex: 1,
+          minHeight: "360px",
           background: "#000000",
           borderRadius: "16px",
           overflow: "hidden",
@@ -983,7 +434,6 @@ export default function CameraPanel() {
                 } else {
                   setEspConnected(false);
                   setEspLatency(null);
-                  setConnectionState("Disconnected");
                   setStreamRetryCount(0);
                 }
               }}
@@ -1136,7 +586,7 @@ export default function CameraPanel() {
                 CAMERA OFFLINE — RETRYING CONNECTION
               </div>
               <div style={{ color: "#8296a8", fontSize: "10px", marginTop: "1px" }}>
-                Enter camera IP above and click Test Connection | Live feed connects when hardware responds
+                Set ESP #1 · Camera IP in the 3-ESP Device Hub above and click Test
               </div>
             </div>
             <button

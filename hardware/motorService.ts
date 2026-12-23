@@ -57,18 +57,18 @@ export const MOTOR_COMMAND_SPECS: Readonly<Record<MotorCommandId, MotorCommandSp
   left: {
     id: "left",
     path: "/left",
-    fallbackPaths: ["/p1reverse", "/p2forward"],
-    label: "Turning Left",
-    pair1: "REVERSE",
+    fallbackPaths: ["/p1stop", "/p2forward"],
+    label: "Turning Left (Pair 2 Forward)",
+    pair1: "STOP",
     pair2: "FORWARD",
   },
   right: {
     id: "right",
     path: "/right",
-    fallbackPaths: ["/p1forward", "/p2reverse"],
-    label: "Turning Right",
+    fallbackPaths: ["/p1forward", "/p2stop"],
+    label: "Turning Right (Pair 1 Forward)",
     pair1: "FORWARD",
-    pair2: "REVERSE",
+    pair2: "STOP",
   },
 };
 
@@ -88,6 +88,7 @@ export interface MotorStatusSnapshot {
   pair1: PairDirection;
   pair2: PairDirection;
   lastCommand: string;
+  lastLatencyMs: number | null;
   lastUpdatedAtMs: number | null;
   relayLastSeenAtMs: number | null;
   lastError: string | null;
@@ -209,6 +210,7 @@ export class NodeMcuMotorService {
   private pair1: PairDirection = "STOP";
   private pair2: PairDirection = "STOP";
   private lastCommand = "Ready to control motors";
+  private lastLatencyMs: number | null = null;
   private lastUpdatedAtMs: number | null = null;
   private lastSuccessAtMs: number | null = null;
   private lastError: string | null = null;
@@ -249,6 +251,7 @@ export class NodeMcuMotorService {
       };
     }
     this.targetUrl = check.normalizedUrl;
+    this.lastLatencyMs = null;
     this.lastError = null;
     return {
       ok: true,
@@ -282,6 +285,7 @@ export class NodeMcuMotorService {
       pair1: this.pair1,
       pair2: this.pair2,
       lastCommand: this.lastCommand,
+      lastLatencyMs: this.lastLatencyMs,
       lastUpdatedAtMs: this.lastUpdatedAtMs,
       relayLastSeenAtMs: this.relayLastSeenAtMs,
       lastError: this.lastError,
@@ -294,7 +298,9 @@ export class NodeMcuMotorService {
     }
 
     try {
+      const probeStart = Date.now();
       const statusRes = await fetchControllerText(`${this.targetUrl}/status`, MOTOR_STATUS_PROBE_TIMEOUT_MS);
+      this.lastLatencyMs = Date.now() - probeStart;
       if (statusRes.statusCode >= 200 && statusRes.statusCode < 300) {
         try {
           const parsed = JSON.parse(statusRes.body) as {
@@ -320,7 +326,9 @@ export class NodeMcuMotorService {
       }
 
       // Original motors.ino serves HTML on "/" instead of "/status"
+      const rootStart = Date.now();
       const rootRes = await fetchControllerText(`${this.targetUrl}/`, MOTOR_STATUS_PROBE_TIMEOUT_MS);
+      this.lastLatencyMs = Date.now() - rootStart;
       if (rootRes.statusCode >= 200 && rootRes.statusCode < 400) {
         this.lastSuccessAtMs = Date.now();
         this.lastError = null;
@@ -345,7 +353,9 @@ export class NodeMcuMotorService {
   private async executeDirectCommand(cmd: MotorCommandId): Promise<MotorCommandResult> {
     const spec = MOTOR_COMMAND_SPECS[cmd];
     try {
+      const cmdStart = Date.now();
       const primary = await fetchControllerText(`${this.targetUrl}${spec.path}`);
+      this.lastLatencyMs = Date.now() - cmdStart;
       if (primary.statusCode >= 200 && primary.statusCode < 300) {
         const text = primary.body || spec.label;
         this.applyPairState(spec, text);

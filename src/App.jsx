@@ -84,11 +84,10 @@ function App() {
   useEffect(() => {
     const idle = window.requestIdleCallback || ((cb) => setTimeout(cb, 1500));
     const id = idle(() => {
-      // NOTE: ImageAnalysis and ModelViewer are deliberately excluded — both pull in
-      // three.js (Preview3D / RobotViewer), and we must not load 3D code from the public
-      // Home page. They load on demand when their routes are actually visited.
+      // NOTE: ModelViewer is deliberately excluded — it pulls in three.js (RobotViewer),
+      // and we must not load 3D code from the public Home page. It loads on demand.
       load.Home(); load.Login(); load.Dashboard();
-      load.RoutePlanner(); load.History(); load.About();
+      load.RoutePlanner(); load.History(); load.About(); load.ImageAnalysis();
     });
     return () => window.cancelIdleCallback && window.cancelIdleCallback(id);
   }, []);

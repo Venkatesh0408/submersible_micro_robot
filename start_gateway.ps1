@@ -1,8 +1,11 @@
-# VSTY Camera & Motor Gateway Launcher for Windows PowerShell 5.1+
+# VSTY Camera, Motor & Sensor Gateway Launcher for Windows PowerShell 5.1+
 param(
     [string]$CameraIP = "192.168.43.166",
     [string]$MotorIP = "",
+    [string]$SensorIP = "",
+    [string]$SensorPath = "",
     [switch]$MotorsOnly,
+    [switch]$SensorsOnly,
     [string]$Token = $env:VSTY_AUTH_TOKEN
 )
 
@@ -10,7 +13,7 @@ $ErrorActionPreference = "Continue"
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "       VSTY Submersible Robot - Camera Gateway            " -ForegroundColor Cyan
+Write-Host "   VSTY Submersible Robot - Unified Hardware Gateway      " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Inspect local network
@@ -24,27 +27,61 @@ Write-Host "Laptop Wi-Fi SSID : " -NoNewline
 Write-Host $wifiDisplay -ForegroundColor Green
 Write-Host "Laptop IPv4       : " -NoNewline
 Write-Host $ipDisplay -ForegroundColor Green
-Write-Host "Target Camera     : " -NoNewline
-Write-Host $CameraIP -ForegroundColor Green
+if (-not $MotorsOnly -and -not $SensorsOnly) {
+    Write-Host "Target Camera     : " -NoNewline
+    Write-Host $CameraIP -ForegroundColor Green
+}
+if ($MotorIP -or $MotorsOnly) {
+    Write-Host "Target Motor ESP  : " -NoNewline
+    Write-Host $(if ($MotorIP) { $MotorIP } else { "192.168.4.1" }) -ForegroundColor Green
+}
+if ($SensorIP -or $SensorsOnly) {
+    Write-Host "Target Sensor ESP : " -NoNewline
+    Write-Host $(if ($SensorIP) { $SensorIP } else { "10.89.228.84" }) -ForegroundColor Green
+}
 Write-Host ""
 
-# 2. Extract clean target host and check subnet alignment (skip camera check in -MotorsOnly mode)
-$subnetCheckHost = if ($MotorsOnly) { if ($MotorIP) { $MotorIP } else { "192.168.4.1" } } else { $CameraIP }
-$camHost = $subnetCheckHost -replace '^https?://', ''
-$camHost = ($camHost -split '/')[0]
-$camHost = ($camHost -split ':')[0]
+function Get-CleanHost([string]$raw) {
+    if (-not $raw) { return "" }
+    $h = $raw -replace '^https?://', ''
+    $h = ($h -split '/')[0]
+    $h = ($h -split ':')[0]
+    return $h
+}
 
-$camParts = $camHost -split '\.'
-$localParts = $ipDisplay -split '\.'
-if ($camParts.Count -eq 4 -and $localParts.Count -eq 4) {
-    $camPrefix = ($camParts[0..2]) -join '.'
-    $localPrefix = ($localParts[0..2]) -join '.'
-    if ($camPrefix -ne $localPrefix -and $camHost -notlike "192.168.4.*") {
-        Write-Host "[!] NETWORK MISMATCH DETECTED!" -ForegroundColor Red
-        Write-Host "    Your laptop is connected to: '$wifiDisplay' ($ipDisplay)" -ForegroundColor Yellow
-        Write-Host "    The target device is set to: $camHost" -ForegroundColor Yellow
-        Write-Host ""
-        Write-Host "    -> Ensure both your laptop and ESP device are connected to the same Wi-Fi / hotspot." -ForegroundColor Cyan
+function Get-Prefix([string]$ip) {
+    $parts = $ip -split '\.'
+    if ($parts.Count -eq 4) { return ($parts[0..2]) -join '.' }
+    return ""
+}
+
+# 2. Check subnet alignment across laptop, camera, motor, and sensor
+$resolvedMotorHost = if ($MotorIP -or $MotorsOnly) { Get-CleanHost $(if ($MotorIP) { $MotorIP } else { "192.168.4.1" }) } else { "" }
+$resolvedSensorHost = if ($SensorIP -or $SensorsOnly) { Get-CleanHost $(if ($SensorIP) { $SensorIP } else { "10.89.228.84" }) } else { "" }
+$resolvedCamHost = if (-not $MotorsOnly -and -not $SensorsOnly) { Get-CleanHost $CameraIP } else { "" }
+$localPrefix = Get-Prefix $ipDisplay
+$motorPrefix = Get-Prefix $resolvedMotorHost
+$sensorPrefix = Get-Prefix $resolvedSensorHost
+
+if ($motorPrefix -and $sensorPrefix -and ($motorPrefix -ne $sensorPrefix)) {
+    Write-Host "[!] DUAL-SUBNET CONFLICT DETECTED!" -ForegroundColor Red
+    Write-Host "    Motor ESP  : $resolvedMotorHost ($motorPrefix.x)" -ForegroundColor Yellow
+    Write-Host "    Sensor ESP : $resolvedSensorHost ($sensorPrefix.x)" -ForegroundColor Yellow
+    Write-Host "    -> Put both ESPs on the same hotspot (USE_STATION_WIFI=true) or use a second adapter." -ForegroundColor Cyan
+    Write-Host ""
+}
+
+foreach ($entry in @(
+    @{ Label = "Camera"; Host = $resolvedCamHost },
+    @{ Label = "Motor"; Host = $resolvedMotorHost },
+    @{ Label = "Sensor"; Host = $resolvedSensorHost }
+)) {
+    if (-not $entry.Host) { continue }
+    $p = Get-Prefix $entry.Host
+    if ($p -and $localPrefix -and ($p -ne $localPrefix) -and ($entry.Host -notlike "192.168.4.*")) {
+        Write-Host "[!] NETWORK MISMATCH ($($entry.Label) ESP)!" -ForegroundColor Red
+        Write-Host "    Laptop : '$wifiDisplay' ($ipDisplay)" -ForegroundColor Yellow
+        Write-Host "    Target : $($entry.Host)" -ForegroundColor Yellow
         Write-Host ""
     }
 }
@@ -56,7 +93,7 @@ if (-not $Token) {
 }
 
 if (-not $Token) {
-    Write-Host "ERROR: An operator token is required to relay video to Render." -ForegroundColor Red
+    Write-Host "ERROR: An operator token is required to relay hardware to Render." -ForegroundColor Red
     Write-Host "Log into https://submersible-micro-robot.onrender.com/dashboard and click 'Copy Gateway Token'." -ForegroundColor Yellow
     exit 1
 }
@@ -70,15 +107,18 @@ if ($CameraIP -like "http*") {
     $targetUrl = "http://${CameraIP}:81/stream"
 }
 
-# 5. Resolve Optional NodeMCU Motor Controller URL & Run Python Gateway
+# 5. Build Arguments & Run Unified Python Gateway
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $scriptDir
 
 $gatewayArgs = @("-u", "tools/camera_gateway.py", "--token", $Token)
-if ($MotorsOnly) {
+if ($MotorsOnly -or $SensorsOnly) {
     $gatewayArgs += "--no-camera"
-    if (-not $MotorIP) {
+    if ($MotorsOnly -and -not $MotorIP) {
         $MotorIP = "192.168.4.1"
+    }
+    if ($SensorsOnly -and -not $SensorIP) {
+        $SensorIP = "10.89.228.84"
     }
 } else {
     Write-Host "Connecting to stream: $targetUrl" -ForegroundColor Cyan
@@ -89,6 +129,15 @@ if ($MotorIP) {
     $motorUrl = if ($MotorIP -like "http*") { $MotorIP } else { "http://$MotorIP" }
     Write-Host "Relaying motors to  : $motorUrl" -ForegroundColor Cyan
     $gatewayArgs += @("--motor-url", $motorUrl)
+}
+
+if ($SensorIP) {
+    $sensorUrl = if ($SensorIP -like "http*") { $SensorIP } else { "http://$SensorIP" }
+    Write-Host "Relaying sensors    : $sensorUrl$SensorPath" -ForegroundColor Cyan
+    $gatewayArgs += @("--sensor-url", $sensorUrl)
+    if ($SensorPath) {
+        $gatewayArgs += @("--sensor-path", $SensorPath)
+    }
 }
 
 Write-Host "Starting gateway relay..." -ForegroundColor Cyan

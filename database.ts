@@ -13,9 +13,15 @@ export interface RobotConfig {
   streamPath: string;
   capturePath: string;
   connectionMode: "LOCAL_GATEWAY" | "CLOUD_REMOTE";
+  motorUrl?: string;
+  sensorUrl?: string;
+  sensorPath?: string;
   lastVerifiedAt: string | null;
   updatedAt: string;
 }
+
+export const DEFAULT_MOTOR_URL_DB = "http://192.168.4.1";
+export const DEFAULT_SENSOR_URL_DB = "http://10.89.228.84";
 
 // Inspection history & robot configuration store. Uses Neon Postgres when DATABASE_URL is set,
 // otherwise falls back to local JSON files so the app still runs offline.
@@ -55,9 +61,15 @@ if (CONNECTION) {
                 stream_path TEXT NOT NULL DEFAULT '/stream',
                 capture_path TEXT NOT NULL DEFAULT '/capture',
                 connection_mode TEXT NOT NULL DEFAULT 'LOCAL_GATEWAY',
+                motor_url TEXT NOT NULL DEFAULT 'http://192.168.4.1',
+                sensor_url TEXT NOT NULL DEFAULT 'http://10.89.228.84',
+                sensor_path TEXT NOT NULL DEFAULT '',
                 last_verified_at TIMESTAMPTZ,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             );
+            ALTER TABLE robot_configurations ADD COLUMN IF NOT EXISTS motor_url TEXT NOT NULL DEFAULT 'http://192.168.4.1';
+            ALTER TABLE robot_configurations ADD COLUMN IF NOT EXISTS sensor_url TEXT NOT NULL DEFAULT 'http://10.89.228.84';
+            ALTER TABLE robot_configurations ADD COLUMN IF NOT EXISTS sensor_path TEXT NOT NULL DEFAULT '';
         `)
         .then(() => {
             console.log("[db] Connected to Neon Postgres (analysis_history & robot_configurations ready)");
@@ -177,7 +189,9 @@ export async function getRobotConfig(userId: string | number): Promise<RobotConf
         try {
             const res = await pool.query(
                 `SELECT user_id, robot_name, camera_ip, stream_port, capture_port,
-                        stream_path, capture_path, connection_mode, last_verified_at, updated_at
+                        stream_path, capture_path, connection_mode,
+                        motor_url, sensor_url, sensor_path,
+                        last_verified_at, updated_at
                  FROM robot_configurations
                  WHERE user_id = $1`,
                 [uid]
@@ -193,6 +207,9 @@ export async function getRobotConfig(userId: string | number): Promise<RobotConf
                 streamPath: row.stream_path,
                 capturePath: row.capture_path,
                 connectionMode: row.connection_mode as "LOCAL_GATEWAY" | "CLOUD_REMOTE",
+                motorUrl: typeof row.motor_url === "string" && row.motor_url ? row.motor_url : DEFAULT_MOTOR_URL_DB,
+                sensorUrl: typeof row.sensor_url === "string" && row.sensor_url ? row.sensor_url : DEFAULT_SENSOR_URL_DB,
+                sensorPath: typeof row.sensor_path === "string" ? row.sensor_path : "",
                 lastVerifiedAt: row.last_verified_at ? new Date(row.last_verified_at).toISOString() : null,
                 updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
             };
@@ -203,7 +220,62 @@ export async function getRobotConfig(userId: string | number): Promise<RobotConf
     }
 
     const configs = fileGetConfigs();
-    return configs[uid] ?? null;
+    const existing = configs[uid];
+    if (!existing) return null;
+    return {
+        ...existing,
+        motorUrl: typeof existing.motorUrl === "string" && existing.motorUrl ? existing.motorUrl : DEFAULT_MOTOR_URL_DB,
+        sensorUrl: typeof existing.sensorUrl === "string" && existing.sensorUrl ? existing.sensorUrl : DEFAULT_SENSOR_URL_DB,
+        sensorPath: typeof existing.sensorPath === "string" ? existing.sensorPath : "",
+    };
+}
+
+export async function getAnySavedRobotConfig(): Promise<RobotConfig | null> {
+    if (ready) await ready;
+    if (pool) {
+        try {
+            const res = await pool.query(
+                `SELECT user_id, robot_name, camera_ip, stream_port, capture_port,
+                        stream_path, capture_path, connection_mode,
+                        motor_url, sensor_url, sensor_path,
+                        last_verified_at, updated_at
+                 FROM robot_configurations
+                 ORDER BY updated_at DESC
+                 LIMIT 1`
+            );
+            if (res.rows.length === 0) return null;
+            const row = res.rows[0];
+            return {
+                userId: row.user_id,
+                robotName: row.robot_name,
+                cameraIp: row.camera_ip,
+                streamPort: Number(row.stream_port),
+                capturePort: Number(row.capture_port),
+                streamPath: row.stream_path,
+                capturePath: row.capture_path,
+                connectionMode: row.connection_mode as "LOCAL_GATEWAY" | "CLOUD_REMOTE",
+                motorUrl: typeof row.motor_url === "string" && row.motor_url ? row.motor_url : DEFAULT_MOTOR_URL_DB,
+                sensorUrl: typeof row.sensor_url === "string" && row.sensor_url ? row.sensor_url : DEFAULT_SENSOR_URL_DB,
+                sensorPath: typeof row.sensor_path === "string" ? row.sensor_path : "",
+                lastVerifiedAt: row.last_verified_at ? new Date(row.last_verified_at).toISOString() : null,
+                updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+            };
+        } catch (err: any) {
+            console.error("[db] getAnySavedRobotConfig postgres error:", err.message);
+            return null;
+        }
+    }
+
+    const all = Object.values(fileGetConfigs());
+    if (all.length === 0) return null;
+    all.sort((a, b) => Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"));
+    const latest = all[0];
+    return {
+        ...latest,
+        motorUrl: typeof latest.motorUrl === "string" && latest.motorUrl ? latest.motorUrl : DEFAULT_MOTOR_URL_DB,
+        sensorUrl: typeof latest.sensorUrl === "string" && latest.sensorUrl ? latest.sensorUrl : DEFAULT_SENSOR_URL_DB,
+        sensorPath: typeof latest.sensorPath === "string" ? latest.sensorPath : "",
+    };
 }
 
 export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
@@ -214,8 +286,10 @@ export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
             await pool.query(
                 `INSERT INTO robot_configurations (
                     user_id, robot_name, camera_ip, stream_port, capture_port,
-                    stream_path, capture_path, connection_mode, last_verified_at, updated_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+                    stream_path, capture_path, connection_mode,
+                    motor_url, sensor_url, sensor_path,
+                    last_verified_at, updated_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
                  ON CONFLICT (user_id) DO UPDATE SET
                     robot_name = EXCLUDED.robot_name,
                     camera_ip = EXCLUDED.camera_ip,
@@ -224,6 +298,9 @@ export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
                     stream_path = EXCLUDED.stream_path,
                     capture_path = EXCLUDED.capture_path,
                     connection_mode = EXCLUDED.connection_mode,
+                    motor_url = COALESCE($13, robot_configurations.motor_url),
+                    sensor_url = COALESCE($14, robot_configurations.sensor_url),
+                    sensor_path = COALESCE($15, robot_configurations.sensor_path),
                     last_verified_at = COALESCE(EXCLUDED.last_verified_at, robot_configurations.last_verified_at),
                     updated_at = now()`,
                 [
@@ -235,7 +312,13 @@ export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
                     config.streamPath || "/stream",
                     config.capturePath || "/capture",
                     config.connectionMode || "LOCAL_GATEWAY",
+                    config.motorUrl ?? DEFAULT_MOTOR_URL_DB,
+                    config.sensorUrl ?? DEFAULT_SENSOR_URL_DB,
+                    config.sensorPath ?? "",
                     config.lastVerifiedAt ? new Date(config.lastVerifiedAt) : null,
+                    config.motorUrl !== undefined ? config.motorUrl : null,
+                    config.sensorUrl !== undefined ? config.sensorUrl : null,
+                    config.sensorPath !== undefined ? config.sensorPath : null,
                 ]
             );
             return true;
@@ -247,9 +330,14 @@ export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
 
     try {
         const configs = fileGetConfigs();
+        const existing = configs[uid];
         configs[uid] = {
+            ...existing,
             ...config,
             userId: uid,
+            motorUrl: config.motorUrl !== undefined ? config.motorUrl : (existing?.motorUrl ?? DEFAULT_MOTOR_URL_DB),
+            sensorUrl: config.sensorUrl !== undefined ? config.sensorUrl : (existing?.sensorUrl ?? DEFAULT_SENSOR_URL_DB),
+            sensorPath: config.sensorPath !== undefined ? config.sensorPath : (existing?.sensorPath ?? ""),
             updatedAt: new Date().toISOString(),
         };
         fileWriteConfigs(configs);
@@ -258,6 +346,34 @@ export async function saveRobotConfig(config: RobotConfig): Promise<boolean> {
         console.error("[db] saveRobotConfig file error:", err);
         return false;
     }
+}
+
+export async function updateRobotDeviceEndpoints(
+    userId: string | number,
+    patch: { motorUrl?: string; sensorUrl?: string; sensorPath?: string }
+): Promise<boolean> {
+    const existing = await getRobotConfig(userId);
+    const base: RobotConfig = existing ?? {
+        userId: String(userId),
+        robotName: "VSTY Submersible Micro Robot",
+        cameraIp: "",
+        streamPort: 81,
+        capturePort: 80,
+        streamPath: "/stream",
+        capturePath: "/capture",
+        connectionMode: "LOCAL_GATEWAY",
+        motorUrl: DEFAULT_MOTOR_URL_DB,
+        sensorUrl: DEFAULT_SENSOR_URL_DB,
+        sensorPath: "",
+        lastVerifiedAt: null,
+        updatedAt: new Date().toISOString(),
+    };
+    return saveRobotConfig({
+        ...base,
+        motorUrl: patch.motorUrl !== undefined ? patch.motorUrl : base.motorUrl,
+        sensorUrl: patch.sensorUrl !== undefined ? patch.sensorUrl : base.sensorUrl,
+        sensorPath: patch.sensorPath !== undefined ? patch.sensorPath : base.sensorPath,
+    });
 }
 
 export async function updateLastVerified(userId: string | number, timestamp = new Date().toISOString()): Promise<boolean> {

@@ -11,7 +11,7 @@ import rateLimit from "express-rate-limit";
 import xss from "xss";
 import { z } from "zod";
 import { logger } from "./logger.js";
-import { getHistory, saveHistoryItem, deleteHistoryItem, getRobotConfig, saveRobotConfig, updateLastVerified, RobotConfig } from "./database.js";
+import { getHistory, saveHistoryItem, deleteHistoryItem, getRobotConfig, getAnySavedRobotConfig, saveRobotConfig, updateRobotDeviceEndpoints, updateLastVerified, RobotConfig } from "./database.js";
 import jwt from "jsonwebtoken";
 import argon2 from "argon2";
 import cookieParser from "cookie-parser";
@@ -19,11 +19,13 @@ import { AuthError, getAuthStore } from "./authStore.js";
 import { HardwareAdapter } from "./hardware/hardwareAdapter.js";
 import { validateCamUrl, isValidJpeg, extractFirstJpegFrame } from "./hardware/cameraService.js";
 import { NodeMcuMotorService, isValidMotorCommand } from "./hardware/motorService.js";
+import { EspSensorService, SENSOR_RESPONSE_MAX_BYTES } from "./hardware/sensorService.js";
 
 dotenv.config();
 
 export const hardwareAdapter = new HardwareAdapter();
 export const motorService = new NodeMcuMotorService();
+export const sensorService = new EspSensorService();
 
 function isCloudRuntime(): boolean {
   return Boolean(hardwareAdapter.config.isCloudEnvironment || process.env.RENDER || process.env.VERCEL);
@@ -1636,6 +1638,9 @@ app.get("/api/robot/config", authenticateToken, async (req: AuthenticatedRequest
         streamPath: "/stream",
         capturePath: "/capture",
         connectionMode: "LOCAL_GATEWAY",
+        motorUrl: motorService.getTargetUrl(),
+        sensorUrl: sensorService.getTargetUrl(),
+        sensorPath: sensorService.getConfiguredPath(),
         lastVerifiedAt: null,
         updatedAt: new Date().toISOString(),
       };
@@ -2405,7 +2410,7 @@ app.get("/api/motors/status", authenticateToken, async (req, res) => {
   res.json({ success: true, ...status });
 });
 
-app.post("/api/motors/config", requireAdmin, (req, res) => {
+app.post("/api/motors/config", requireOperatorOrAdmin, async (req: AuthenticatedRequest, res) => {
   const isCloud = isCloudRuntime();
   if (!isCloud && !isLocalRequest(req)) {
     return res.status(403).json({ success: false, message: "Updating motor controller IP is restricted to local host execution." });
@@ -2423,6 +2428,9 @@ app.post("/api/motors/config", requireAdmin, (req, res) => {
   const updated = motorService.updateConfig(candidate);
   if (!updated.ok) {
     return res.status(400).json({ success: false, message: updated.reason || "Invalid motor controller address." });
+  }
+  if (req.user?.id) {
+    await updateRobotDeviceEndpoints(req.user.id, { motorUrl: updated.targetUrl }).catch(() => {});
   }
   eventLogs.unshift({
     type: "HARDWARE",
@@ -2477,6 +2485,85 @@ app.post("/api/motors/relay/ack", requireOperatorOrAdmin, (req, res) => {
     : undefined;
   const acked = motorService.ackRelayCommand({ seq, success, responseText, error });
   res.json({ success: true, found: Boolean(acked), result: acked });
+});
+
+// ==========================================================
+// LIVE SENSOR ESP API (/api/sensors/live/*)
+// Supports direct local HTTP polling (default http://10.89.228.84) and Cloud Relay push
+// ==========================================================
+app.get("/api/sensors/live/status", authenticateToken, async (req, res) => {
+  const quick = req.query.quick === "true";
+  const isCloud = isCloudRuntime();
+  if (!isCloud && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Live sensor status is restricted to local host execution." });
+  }
+  const status = quick
+    ? sensorService.getSnapshot(isCloud)
+    : await sensorService.checkStatus(isCloud);
+  res.json({ success: true, ...status });
+});
+
+app.post("/api/sensors/live/config", requireOperatorOrAdmin, async (req: AuthenticatedRequest, res) => {
+  const isCloud = isCloudRuntime();
+  if (!isCloud && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Updating sensor ESP IP is restricted to local host execution." });
+  }
+  const { targetUrl, ip, port, path: rawPath } = req.body || {};
+  let candidate = typeof targetUrl === "string" ? targetUrl.trim() : "";
+  if (!candidate && typeof ip === "string" && ip.trim()) {
+    const cleanIp = ip.trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+    const portNum = port !== undefined ? Number(port) : 80;
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ success: false, message: "Port must be between 1 and 65535." });
+    }
+    candidate = portNum === 80 ? `http://${cleanIp}` : `http://${cleanIp}:${portNum}`;
+  }
+  const pathArg = typeof rawPath === "string" ? rawPath : undefined;
+  const updated = sensorService.updateConfig(candidate, pathArg);
+  if (!updated.ok) {
+    return res.status(400).json({ success: false, message: updated.reason || "Invalid sensor ESP address." });
+  }
+  if (req.user?.id) {
+    await updateRobotDeviceEndpoints(req.user.id, {
+      sensorUrl: updated.targetUrl,
+      sensorPath: updated.configuredPath,
+    }).catch(() => {});
+  }
+  eventLogs.unshift({
+    type: "HARDWARE",
+    message: `Sensor ESP target updated to ${updated.targetHost}${updated.configuredPath || ""}`,
+    time: new Date().toLocaleTimeString(),
+  });
+  res.json({ success: true, ...sensorService.getSnapshot(isCloud) });
+});
+
+app.post("/api/sensors/live/relay/push", requireOperatorOrAdmin, (req, res) => {
+  if (!isCloudRuntime() && !isLocalRequest(req)) {
+    return res.status(403).json({ success: false, message: "Sensor relay is restricted in local mode." });
+  }
+  const rawBody = typeof req.body?.rawBody === "string" ? req.body.rawBody : "";
+  if (rawBody.length > SENSOR_RESPONSE_MAX_BYTES) {
+    return res.status(413).json({ success: false, message: "Sensor payload exceeds 16 KB limit." });
+  }
+  const contentType = typeof req.body?.contentType === "string" ? req.body.contentType.slice(0, 128) : "";
+  const sourcePath = typeof req.body?.sourcePath === "string" ? req.body.sourcePath.slice(0, 128) : "/";
+  const httpStatus = typeof req.body?.httpStatus === "number" && Number.isFinite(req.body.httpStatus)
+    ? Math.trunc(req.body.httpStatus)
+    : null;
+  const latencyMs = typeof req.body?.latencyMs === "number" && Number.isFinite(req.body.latencyMs)
+    ? req.body.latencyMs
+    : null;
+  const error = typeof req.body?.error === "string" ? req.body.error.slice(0, 256) : null;
+
+  const snap = sensorService.ingestRelayReading({
+    rawBody,
+    contentType,
+    sourcePath,
+    httpStatus,
+    latencyMs,
+    error,
+  });
+  res.json({ success: true, online: snap.online, readingCount: snap.readings.length });
 });
 
 
@@ -2774,6 +2861,17 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", async () => {
     console.log(`Server running on http://0.0.0.0:${PORT} [Hardware Mode: ${hardwareAdapter.mode}]`);
+    try {
+      const saved = await getAnySavedRobotConfig();
+      if (saved?.motorUrl) {
+        motorService.updateConfig(saved.motorUrl);
+      }
+      if (saved?.sensorUrl) {
+        sensorService.updateConfig(saved.sensorUrl, saved.sensorPath ?? "");
+      }
+    } catch (err) {
+      logger.warn(`[Device Config Startup] Failed to hydrate saved ESP endpoints: ${(err as Error).message}`);
+    }
     if (hardwareAdapter.mode === "REAL" && hardwareAdapter.config.controller.serialPort) {
       const conn = await hardwareAdapter.connectController();
       logger.info(`[Hardware Startup] ${conn.message} (Propulsion remains DISARMED on startup)`);
