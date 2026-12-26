@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { motion } from "framer-motion";
 import NotificationListener from "./components/NotificationListener";
@@ -46,35 +46,105 @@ const ProtectedRoute = ({ children }) => {
   return children;
 };
 
-// Instant navigation: a keyed fade-in (no AnimatePresence exit-wait, which used to
-// stall every click by fading the old page out before loading the next).
+// Instant navigation with keep-alive for active workspace pages (/dashboard,
+// /route-planner, /image-analysis) so live streams, auto-capture timers,
+// sensor sparklines, and user settings keep running when switching pages.
+const KEEP_ALIVE_PATHS = new Set(["/dashboard", "/route-planner", "/image-analysis"]);
+
 function AnimatedRoutes() {
   const location = useLocation();
+  const { isAuthed, loading } = useAuth();
+  const path = location.pathname;
+
+  const [visited, setVisited] = useState({
+    dashboard: false,
+    routePlanner: false,
+    imageAnalysis: false,
+  });
+
+  useEffect(() => {
+    if (!isAuthed) {
+      setVisited({ dashboard: false, routePlanner: false, imageAnalysis: false });
+      return;
+    }
+    setVisited((prev) => {
+      const next = {
+        dashboard: prev.dashboard || path === "/dashboard",
+        routePlanner: prev.routePlanner || path === "/route-planner",
+        imageAnalysis: prev.imageAnalysis || path === "/image-analysis",
+      };
+      if (
+        next.dashboard === prev.dashboard &&
+        next.routePlanner === prev.routePlanner &&
+        next.imageAnalysis === prev.imageAnalysis
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [isAuthed, path]);
+
+  // Notify maps/charts/layout observers when a kept-alive page becomes visible again.
+  useEffect(() => {
+    if (KEEP_ALIVE_PATHS.has(path)) {
+      const id = setTimeout(() => window.dispatchEvent(new Event("resize")), 40);
+      return () => clearTimeout(id);
+    }
+  }, [path]);
+
+  const isKeepAliveRoute = KEEP_ALIVE_PATHS.has(path);
+  const showDashboard = visited.dashboard || (isAuthed && path === "/dashboard");
+  const showRoutePlanner = visited.routePlanner || (isAuthed && path === "/route-planner");
+  const showImageAnalysis = visited.imageAnalysis || (isAuthed && path === "/image-analysis");
+
   return (
-    <motion.div key={location.pathname} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.18, ease: "easeOut" }}>
-      <Suspense fallback={<LoadingAnimation />}>
-        <Routes location={location}>
-          <Route path="/" element={<Splash />} />
-          <Route path="/home" element={<Home />} />
-          <Route path="/main" element={<Navigate to="/home" replace />} />
-          <Route path="/about" element={<About />} />
-          <Route path="/auth/callback" element={<AuthCallback />} />
-          <Route path="/welcome" element={<Welcome />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/model" element={<ModelViewerPage />} />
-          <Route path="/assembly" element={<Navigate to="/model" replace />} />
-          <Route path="/3d" element={<Navigate to="/model" replace />} />
+    <>
+      {isAuthed && !loading && (
+        <Suspense fallback={<LoadingAnimation />}>
+          {showDashboard && (
+            <div style={{ display: path === "/dashboard" ? "block" : "none" }} aria-hidden={path !== "/dashboard"}>
+              <Dashboard />
+            </div>
+          )}
+          {showRoutePlanner && (
+            <div style={{ display: path === "/route-planner" ? "block" : "none" }} aria-hidden={path !== "/route-planner"}>
+              <RoutePlanner />
+            </div>
+          )}
+          {showImageAnalysis && (
+            <div style={{ display: path === "/image-analysis" ? "block" : "none" }} aria-hidden={path !== "/image-analysis"}>
+              <ImageAnalysis />
+            </div>
+          )}
+        </Suspense>
+      )}
 
-          {/* Protected Routes */}
-          <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>} />
-          <Route path="/route-planner" element={<ProtectedRoute><RoutePlanner /></ProtectedRoute>} />
-          <Route path="/image-analysis" element={<ProtectedRoute><ImageAnalysis /></ProtectedRoute>} />
-          <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
+      {!isKeepAliveRoute ? (
+        <motion.div key={path} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.18, ease: "easeOut" }}>
+          <Suspense fallback={<LoadingAnimation />}>
+            <Routes location={location}>
+              <Route path="/" element={<Splash />} />
+              <Route path="/home" element={<Home />} />
+              <Route path="/main" element={<Navigate to="/home" replace />} />
+              <Route path="/about" element={<About />} />
+              <Route path="/auth/callback" element={<AuthCallback />} />
+              <Route path="/welcome" element={<Welcome />} />
+              <Route path="/login" element={<Login />} />
+              <Route path="/model" element={<ModelViewerPage />} />
+              <Route path="/assembly" element={<Navigate to="/model" replace />} />
+              <Route path="/3d" element={<Navigate to="/model" replace />} />
 
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </Suspense>
-    </motion.div>
+              {/* Protected non-keep-alive routes */}
+              <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
+
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </motion.div>
+      ) : (
+        !loading && !isAuthed && <Navigate to="/login" replace />
+      )}
+    </>
   );
 }
 

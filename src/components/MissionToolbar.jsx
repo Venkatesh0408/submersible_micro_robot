@@ -61,8 +61,29 @@ export default function MissionToolbar() {
         lastLatencyMs: null,
         lastError: null
     });
-    const [driveMotorsWithDpad, setDriveMotorsWithDpad] = useState(true);
-    const [holdToDrive, setHoldToDrive] = useState(true);
+    const [driveMotorsWithDpad, setDriveMotorsWithDpad] = useState(() => {
+        try {
+            const v = localStorage.getItem("vsty:motor:driveWithDpad");
+            return v === null ? true : v === "true";
+        } catch {
+            return true;
+        }
+    });
+    const [holdToDrive, setHoldToDrive] = useState(() => {
+        try {
+            const v = localStorage.getItem("vsty:motor:holdToDrive");
+            return v === null ? true : v === "true";
+        } catch {
+            return true;
+        }
+    });
+
+    useEffect(() => {
+        try {
+            localStorage.setItem("vsty:motor:driveWithDpad", String(driveMotorsWithDpad));
+            localStorage.setItem("vsty:motor:holdToDrive", String(holdToDrive));
+        } catch {}
+    }, [driveMotorsWithDpad, holdToDrive]);
     const lastMotorToastAtRef = useRef(0);
     const [editingMotorIp, setEditingMotorIp] = useState(false);
     const editingMotorIpRef = useRef(false);

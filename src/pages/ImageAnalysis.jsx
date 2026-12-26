@@ -89,8 +89,21 @@ export default function ImageAnalysis() {
 
   // Live video auto-capture & analyze state
   const [autoCaptureOn, setAutoCaptureOn] = useState(false);
-  const [intervalSec, setIntervalSec] = useState(10);
+  const [intervalSec, setIntervalSec] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem("vsty:ia:intervalSec"));
+      return [5, 10, 30].includes(saved) ? saved : 10;
+    } catch {
+      return 10;
+    }
+  });
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("vsty:ia:intervalSec", String(intervalSec));
+    } catch {}
+  }, [intervalSec]);
 
   const token = getAuthToken();
   const isGuestSession = (guest || isGuestToken(token)) && !backendUser && !session;
