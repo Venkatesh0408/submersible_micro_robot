@@ -2002,18 +2002,24 @@ app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
       });
     }
 
-    const response = await getAI().models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType,
-              data: base64Data
-            }
-          },
-          {
-            text: `Analyze ONLY what is actually visible in this image.
+    const primaryModel = (process.env.GEMINI_VISION_MODEL || "gemini-3.5-flash-lite").trim();
+    const candidateModels = Array.from(new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3.5-flash"]));
+    let response: any = null;
+    let lastModelErr: any = null;
+    for (const modelName of candidateModels) {
+      try {
+        response = await getAI().models.generateContent({
+          model: modelName,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType,
+                  data: base64Data
+                }
+              },
+              {
+                text: `Analyze ONLY what is actually visible in this image.
 Strict rules:
 - Do NOT assume this is an underwater scene unless water or underwater structures are genuinely visible.
 - Do NOT invent cracks, algae, corrosion, rust, pipe leaks, or defects if they are not clearly visible in the image.
@@ -2029,40 +2035,50 @@ Strict rules:
   * "NEEDS ATTENTION" only if a real minor-to-moderate defect is clearly visible.
   * "CRITICAL" only if a severe active defect or hazard is clearly visible.
 - For each detection, provide a factual 1-sentence description, confidence (0-100), severity ("INFO" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"), hex color ("#38bdf8" for INFO, "#22c55e" for LOW, "#f59e0b" for MEDIUM, "#ef4444" for HIGH/CRITICAL), solutionEnglish, and solutionKannada.`
-          }
-        ]
-      },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: { type: Type.STRING, description: "Factual 1-2 sentence description of exactly what is visible in the image" },
-            sceneType: { type: Type.STRING, description: "Accurate scene type such as Indoor / Everyday Object, Outdoor / Ground, Underwater Structure, Water Surface, Pipe / Concrete Surface, or Unclear / Dark" },
-            detections: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  type: { type: Type.STRING, description: "Accurate short label for what is visibly present" },
-                  category: { type: Type.STRING, description: "OBJECT, CONDITION, DEFECT, or ANOMALY" },
-                  description: { type: Type.STRING, description: "1 factual sentence describing what is visibly seen" },
-                  confidence: { type: Type.NUMBER, description: "Confidence score 0-100" },
-                  severity: { type: Type.STRING, description: "INFO, LOW, MEDIUM, HIGH, or CRITICAL" },
-                  color: { type: Type.STRING, description: "Hex color code representing severity (#38bdf8 INFO, #22c55e LOW, #f59e0b MEDIUM, #ef4444 HIGH/CRITICAL)" },
-                  solutionEnglish: { type: Type.STRING, description: "Practical observation note or recommended action in English" },
-                  solutionKannada: { type: Type.STRING, description: "Practical observation note or recommended action in Kannada" }
-                },
-                required: ["type", "category", "description", "confidence", "severity", "color", "solutionEnglish", "solutionKannada"]
               }
-            },
-            overallCondition: { type: Type.STRING, description: "GOOD, OBSERVATION, NEEDS ATTENTION, or CRITICAL" },
-            accuracy: { type: Type.NUMBER, description: "Overall AI confidence/accuracy 0-100" }
+            ]
           },
-          required: ["summary", "sceneType", "detections", "overallCondition", "accuracy"]
-        }
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING, description: "Factual 1-2 sentence description of exactly what is visible in the image" },
+                sceneType: { type: Type.STRING, description: "Accurate scene type such as Indoor / Everyday Object, Outdoor / Ground, Underwater Structure, Water Surface, Pipe / Concrete Surface, or Unclear / Dark" },
+                detections: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      type: { type: Type.STRING, description: "Accurate short label for what is visibly present" },
+                      category: { type: Type.STRING, description: "OBJECT, CONDITION, DEFECT, or ANOMALY" },
+                      description: { type: Type.STRING, description: "1 factual sentence describing what is visibly seen" },
+                      confidence: { type: Type.NUMBER, description: "Confidence score 0-100" },
+                      severity: { type: Type.STRING, description: "INFO, LOW, MEDIUM, HIGH, or CRITICAL" },
+                      color: { type: Type.STRING, description: "Hex color code representing severity (#38bdf8 INFO, #22c55e LOW, #f59e0b MEDIUM, #ef4444 HIGH/CRITICAL)" },
+                      solutionEnglish: { type: Type.STRING, description: "Practical observation note or recommended action in English" },
+                      solutionKannada: { type: Type.STRING, description: "Practical observation note or recommended action in Kannada" }
+                    },
+                    required: ["type", "category", "description", "confidence", "severity", "color", "solutionEnglish", "solutionKannada"]
+                  }
+                },
+                overallCondition: { type: Type.STRING, description: "GOOD, OBSERVATION, NEEDS ATTENTION, or CRITICAL" },
+                accuracy: { type: Type.NUMBER, description: "Overall AI confidence/accuracy 0-100" }
+              },
+              required: ["summary", "sceneType", "detections", "overallCondition", "accuracy"]
+            }
+          }
+        });
+        break;
+      } catch (modelErr: any) {
+        lastModelErr = modelErr;
+        const msg = String(modelErr?.message || modelErr || "");
+        const isModelUnavailable = msg.includes("404") || msg.toLowerCase().includes("no longer available") || msg.toLowerCase().includes("not found");
+        if (!isModelUnavailable) throw modelErr;
+        logger.warn(`Gemini model '${modelName}' unavailable, trying fallback...`);
       }
-    });
+    }
+    if (!response) throw lastModelErr || new Error("No Gemini vision model succeeded.");
 
     const rawText = (response.text || "").trim();
     if (!rawText) {
