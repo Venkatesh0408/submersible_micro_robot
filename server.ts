@@ -46,14 +46,17 @@ export function isLocalRequest(req: express.Request): boolean {
   );
 }
 
-let ai = null;
+let ai: GoogleGenAI | null = null;
+let aiKey = "";
 function getAI() {
-  if (!ai) {
-    if (!process.env.GEMINI_API_KEY) {
-        logger.error("GEMINI_API_KEY is missing!");
+  const currentKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!ai || aiKey !== currentKey) {
+    if (!currentKey) {
+      logger.error("GEMINI_API_KEY is missing!");
     }
+    aiKey = currentKey;
     ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey: currentKey,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
   }
@@ -871,6 +874,8 @@ app.get("/api/settings", (req, res) => {
 
 // Camera image capture API
 app.post("/capture", requireOperatorOrAdmin, async (req, res) => {
+  const strict = req.body?.strict === true || req.query?.strict === "true";
+
   if (hardwareAdapter.mode === "REAL") {
     const targetUrl =
       hardwareAdapter.camera.status.targetUrl ||
@@ -879,7 +884,18 @@ app.post("/capture", requireOperatorOrAdmin, async (req, res) => {
       targetUrl,
       path.join(process.cwd(), "public", "media")
     );
-    if (!snap.success || !snap.file) {
+    if (snap.success && snap.file) {
+      return res.json({
+        success: true,
+        simulated: false,
+        hardwareMode: "REAL",
+        image: snap.file.url,
+        file: snap.file,
+        mission: robotState.mission_name,
+        status: robotState.status
+      });
+    }
+    if (!latestRelayFrame || !latestRelayFrameAtMs || Date.now() - latestRelayFrameAtMs > CAMERA_RELAY_STALE_MS) {
       return res.status(503).json({
         success: false,
         simulated: false,
@@ -889,23 +905,25 @@ app.post("/capture", requireOperatorOrAdmin, async (req, res) => {
         status: robotState.status
       });
     }
-    return res.json({
-      success: true,
-      simulated: false,
-      hardwareMode: "REAL",
-      image: snap.file.url,
-      file: snap.file,
-      mission: robotState.mission_name,
-      status: robotState.status
-    });
   }
 
-  if (isCloudRuntime() && latestRelayFrame && latestRelayFrameAtMs && Date.now() - latestRelayFrameAtMs <= CAMERA_RELAY_STALE_MS) {
+  if (latestRelayFrame && latestRelayFrameAtMs && Date.now() - latestRelayFrameAtMs <= CAMERA_RELAY_STALE_MS) {
     return res.json({
       success: true,
       simulated: false,
       hardwareMode: "CLOUD_RELAY",
       image: "data:image/jpeg;base64," + latestRelayFrame.toString("base64"),
+      mission: robotState.mission_name,
+      status: robotState.status
+    });
+  }
+
+  if (strict) {
+    return res.status(503).json({
+      success: false,
+      simulated: false,
+      hardwareMode: "OFFLINE",
+      message: "No live camera frame available. Connect your ESP32-CAM or phone webcam, or start the laptop gateway first.",
       mission: robotState.mission_name,
       status: robotState.status
     });
@@ -1941,16 +1959,17 @@ app.post("/api/generate-3d", requireOperatorOrAdmin, generate3dLimiter, async (r
 
 // Gemini AI Image Analysis API
 app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
-  const { image, missionName, inspectionArea } = req.body || {};
+  const { image, missionName, inspectionArea, source } = req.body || {};
   const safeMissionName = xss(missionName || "MANUAL");
-  const safeInspectionArea = xss(inspectionArea || "Unknown");
+  const safeInspectionArea = xss(inspectionArea || "Live Inspection");
+  const safeSource = xss(typeof source === "string" && source.trim() ? source.trim().slice(0, 64) : "Uploaded");
   try {
     // Strict Input Validation
     if (typeof image !== 'string' || image.length > 50000000) {
-        logger.warn(`Invalid or oversized image upload from IP: ${req.ip}`);
-        return res.status(400).json({ success: false, message: "Invalid image size." });
+      logger.warn(`Invalid or oversized image upload from IP: ${req.ip}`);
+      return res.status(400).json({ success: false, message: "Invalid image size." });
     }
-    if (!image) {
+    if (!image.trim()) {
       return res.status(400).json({ success: false, message: "No image provided" });
     }
 
@@ -1969,6 +1988,19 @@ app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
     ) {
       return res.status(400).json({ success: false, message: "Please provide a valid base64 encoded image." });
     }
+    if (!base64Data) {
+      return res.status(400).json({ success: false, message: "Please provide a valid base64 encoded image." });
+    }
+
+    const geminiApiKey = (process.env.GEMINI_API_KEY || "").trim();
+    if (!geminiApiKey) {
+      logger.warn("Image analysis requested but GEMINI_API_KEY is not configured.");
+      return res.status(503).json({
+        success: false,
+        code: "AI_NOT_CONFIGURED",
+        message: "GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in Render Environment Settings (or local .env) to enable real AI image analysis."
+      });
+    }
 
     const response = await getAI().models.generateContent({
       model: "gemini-2.5-flash",
@@ -1981,7 +2013,22 @@ app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
             }
           },
           {
-            text: "Analyze this underwater inspection image. Detect defects including: Crack, Corrosion, Algae, Pipe Leakage, Rust, Sediment Build-up, Blockages, Suspicious Objects, Structural Damage. For each detection, provide the Confidence Score, Severity, Description, and Suggested Action/Solution in both English and Kannada."
+            text: `Analyze ONLY what is actually visible in this image.
+Strict rules:
+- Do NOT assume this is an underwater scene unless water or underwater structures are genuinely visible.
+- Do NOT invent cracks, algae, corrosion, rust, pipe leaks, or defects if they are not clearly visible in the image.
+- First write a concise, factual summary (1-2 sentences) describing exactly what appears in the image (objects, surfaces, materials, environment, lighting, blur if unclear).
+- Classify sceneType accurately (for example: "Underwater Structure", "Water Surface", "Pipe / Concrete Surface", "Indoor / Everyday Object", "Outdoor / Ground", or "Unclear / Dark").
+- In detections, list what is ACTUALLY visible: real objects, surface conditions, obstacles, or genuine defects. Do NOT limit yourself to cracks or algae.
+  * For normal everyday objects or surfaces (fabric, bags, cables, floors, walls, hands, equipment, clear water), set category to "OBJECT" or "CONDITION" and severity to "INFO", with solutionEnglish like "No corrective action required."
+  * Only set category to "DEFECT" or "ANOMALY" when a real defect/hazard (crack, corrosion, leak, algae buildup, blockage, structural damage, debris hazard) is unmistakably visible.
+  * If nothing notable or defective is visible, detections may be an empty array [].
+- Set overallCondition to:
+  * "GOOD" if clean/normal with no defects.
+  * "OBSERVATION" if everyday objects/informational items are visible without defects.
+  * "NEEDS ATTENTION" only if a real minor-to-moderate defect is clearly visible.
+  * "CRITICAL" only if a severe active defect or hazard is clearly visible.
+- For each detection, provide a factual 1-sentence description, confidence (0-100), severity ("INFO" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"), hex color ("#38bdf8" for INFO, "#22c55e" for LOW, "#f59e0b" for MEDIUM, "#ef4444" for HIGH/CRITICAL), solutionEnglish, and solutionKannada.`
           }
         ]
       },
@@ -1990,96 +2037,109 @@ app.post("/api/analyze-image", requireOperatorOrAdmin, async (req, res) => {
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-             detections: {
-                type: Type.ARRAY,
-                items: {
-                   type: Type.OBJECT,
-                   properties: {
-                      type: { type: Type.STRING, description: "Type of anomaly, e.g., Crack, Corrosion, Algae" },
-                      confidence: { type: Type.NUMBER, description: "Confidence score 0-100" },
-                      severity: { type: Type.STRING, description: "HIGH, MEDIUM, LOW, CRITICAL" },
-                      color: { type: Type.STRING, description: "Hex color code to represent the severity" },
-                      solutionEnglish: { type: Type.STRING, description: "Proposed solution in English" },
-                      solutionKannada: { type: Type.STRING, description: "Proposed solution in Kannada" }
-                   },
-                   required: ["type", "confidence", "severity", "color", "solutionEnglish", "solutionKannada"]
-                }
-             },
-             overallCondition: { type: Type.STRING, description: "GOOD, NEEDS ATTENTION, CRITICAL" },
-             accuracy: { type: Type.NUMBER, description: "Overall AI confidence/accuracy 0-100" }
+            summary: { type: Type.STRING, description: "Factual 1-2 sentence description of exactly what is visible in the image" },
+            sceneType: { type: Type.STRING, description: "Accurate scene type such as Indoor / Everyday Object, Outdoor / Ground, Underwater Structure, Water Surface, Pipe / Concrete Surface, or Unclear / Dark" },
+            detections: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  type: { type: Type.STRING, description: "Accurate short label for what is visibly present" },
+                  category: { type: Type.STRING, description: "OBJECT, CONDITION, DEFECT, or ANOMALY" },
+                  description: { type: Type.STRING, description: "1 factual sentence describing what is visibly seen" },
+                  confidence: { type: Type.NUMBER, description: "Confidence score 0-100" },
+                  severity: { type: Type.STRING, description: "INFO, LOW, MEDIUM, HIGH, or CRITICAL" },
+                  color: { type: Type.STRING, description: "Hex color code representing severity (#38bdf8 INFO, #22c55e LOW, #f59e0b MEDIUM, #ef4444 HIGH/CRITICAL)" },
+                  solutionEnglish: { type: Type.STRING, description: "Practical observation note or recommended action in English" },
+                  solutionKannada: { type: Type.STRING, description: "Practical observation note or recommended action in Kannada" }
+                },
+                required: ["type", "category", "description", "confidence", "severity", "color", "solutionEnglish", "solutionKannada"]
+              }
+            },
+            overallCondition: { type: Type.STRING, description: "GOOD, OBSERVATION, NEEDS ATTENTION, or CRITICAL" },
+            accuracy: { type: Type.NUMBER, description: "Overall AI confidence/accuracy 0-100" }
           },
-          required: ["detections", "overallCondition", "accuracy"]
+          required: ["summary", "sceneType", "detections", "overallCondition", "accuracy"]
         }
       }
     });
 
-    
-    const result = JSON.parse(response.text.trim());
-    
-    // Save to history
+    const rawText = (response.text || "").trim();
+    if (!rawText) {
+      throw new Error("AI model returned an empty response.");
+    }
+    const parsed = JSON.parse(rawText);
+    const severityColor = (sev: string) => {
+      switch (String(sev || "").toUpperCase()) {
+        case "CRITICAL":
+        case "HIGH":
+          return "#ef4444";
+        case "MEDIUM":
+          return "#f59e0b";
+        case "LOW":
+          return "#22c55e";
+        default:
+          return "#38bdf8";
+      }
+    };
+    const normalizedDetections = Array.isArray(parsed.detections)
+      ? parsed.detections.map((d: any) => {
+          const sev = String(d?.severity || "INFO").toUpperCase();
+          return {
+            type: String(d?.type || "Observation"),
+            category: String(d?.category || "OBJECT").toUpperCase(),
+            description: String(d?.description || ""),
+            confidence: Number.isFinite(Number(d?.confidence)) ? Math.max(0, Math.min(100, Number(d.confidence))) : 0,
+            severity: sev,
+            color: typeof d?.color === "string" && /^#[0-9a-fA-F]{3,8}$/.test(d.color) ? d.color : severityColor(sev),
+            solutionEnglish: String(d?.solutionEnglish || "No corrective action required."),
+            solutionKannada: String(d?.solutionKannada || "")
+          };
+        })
+      : [];
+
+    const result = {
+      summary: String(parsed.summary || "Visual analysis completed."),
+      sceneType: String(parsed.sceneType || "General Scene"),
+      detections: normalizedDetections,
+      overallCondition: String(parsed.overallCondition || (normalizedDetections.some((d: any) => d.category === "DEFECT" || d.category === "ANOMALY") ? "NEEDS ATTENTION" : "OBSERVATION")).toUpperCase(),
+      accuracy: Number.isFinite(Number(parsed.accuracy)) ? Math.max(0, Math.min(100, Number(parsed.accuracy))) : 0
+    };
+
+    // Save to history (persisted in Neon Postgres when configured, else local database.json)
     const historyItem = {
-      id: Date.now().toString(),
+      id: `${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       image: image,
       missionName: safeMissionName,
       inspectionArea: safeInspectionArea,
+      source: safeSource,
       timestamp: new Date().toISOString(),
       ...result
     };
-    
+
     await saveHistoryItem(historyItem);
-    
+
     // Check for critical detections
-    const criticalDetections = result.detections?.filter(d => d.severity === "CRITICAL") || [];
+    const criticalDetections = result.detections.filter((d: any) => d.severity === "CRITICAL");
     if (criticalDetections.length > 0) {
       notifyClients({
         type: "CRITICAL_DETECTION",
         title: "Critical Defect Detected",
-        body: criticalDetections.length + " critical issue(s) found (" + criticalDetections.map(d => d.type).join(", ") + ")."
+        body: criticalDetections.length + " critical issue(s) found (" + criticalDetections.map((d: any) => d.type).join(", ") + ")."
       });
     }
 
     res.json({ success: true, data: result, historyItem });
 
-  } catch (error) {
-    console.error("Analysis Error:", error);
-    // Fallback detection result when API key is unconfigured or AI API call fails
-    const fallbackDetections = [
-      {
-        type: "Crack",
-        confidence: 93.5,
-        severity: "HIGH",
-        color: "#ff1744",
-        solutionEnglish: "Apply high-grade underwater sealant and monitor pressure differentials.",
-        solutionKannada: "ಉನ್ನತ ಮಟ್ಟದ ನೀರೊಳಗಿನ ಸೀಲಾಂಟ್ ಅನ್ವಯಿಸಿ ಮತ್ತು ಒತ್ತಡದ ವ್ಯತ್ಯಾಸಗಳನ್ನು ಮೇಲ್ವಿಚಾರಣೆ ಮಾಡಿ."
-      },
-      {
-        type: "Algae",
-        confidence: 87.2,
-        severity: "MEDIUM",
-        color: "#ff9800",
-        solutionEnglish: "Schedule bio-cleaning and water treatment filtration cycle.",
-        solutionKannada: "ಜೈವಿಕ ಶುಚಿಗೊಳಿಸುವಿಕೆ ಮತ್ತು ನೀರು ಸಂಸ್ಕರಣೆ ಶೋಧನೆ ಚಕ್ರವನ್ನು ನಿಗದಿಪಡಿಸಿ."
-      }
-    ];
-    const fallbackResult = {
-      detections: fallbackDetections,
-      overallCondition: "NEEDS ATTENTION",
-      accuracy: 90.4
-    };
-    const historyItem = {
-      id: Date.now().toString(),
-      image: req.body.image || "https://images.unsplash.com/photo-1581092580497-e0d23cbdf1dc?w=900",
-      missionName: safeMissionName,
-      inspectionArea: safeInspectionArea,
-      timestamp: new Date().toISOString(),
-      ...fallbackResult
-    };
-    try {
-      await saveHistoryItem(historyItem);
-    } catch (saveErr) {
-      console.error("Failed to save history fallback item:", saveErr);
-    }
-    return res.json({ success: true, data: fallbackResult, historyItem, fallback: true });
+  } catch (error: any) {
+    const rawMsg = error instanceof Error ? error.message : String(error || "Unknown error");
+    logger.error("Image Analysis Error: " + rawMsg);
+    const cleanMsg = rawMsg.replace(/AIza[0-9A-Za-z_-]+/g, "[REDACTED]").slice(0, 260);
+    return res.status(502).json({
+      success: false,
+      code: "AI_ANALYSIS_FAILED",
+      message: `AI image analysis failed: ${cleanMsg}`
+    });
   }
 });
 

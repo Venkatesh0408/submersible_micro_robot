@@ -361,11 +361,11 @@ export async function runAI(){
     return await safeFetchJson(`${BASE_URL}/api/detect`);
 }
 
-export async function analyzeImage({ image, missionName, inspectionArea }) {
+export async function analyzeImage({ image, missionName, inspectionArea, source }) {
     const res = await authFetch(`${BASE_URL}/api/analyze-image`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image, missionName, inspectionArea }),
+        body: JSON.stringify({ image, missionName, inspectionArea, source }),
         timeoutMs: ANALYZE_TIMEOUT_MS
     });
     const contentType = res.headers.get("content-type") || "";

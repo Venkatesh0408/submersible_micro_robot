@@ -169,25 +169,40 @@ export default function History() {
                                 <img src={selectedItem.image} alt="Inspection" />
                             </div>
                             <div className="modal-right">
-                                <h3>AI Solutions Report</h3>
+                                <h3>AI Visual Analysis Report</h3>
                                 <div className="modal-scroll">
+                                    {selectedItem.summary && (
+                                        <div style={{background: 'rgba(56, 189, 248, 0.12)', border: '1px solid rgba(56, 189, 248, 0.35)', padding: '14px', borderRadius: '10px', marginBottom: '15px'}}>
+                                            <strong style={{color: '#38bdf8', display: 'block', marginBottom: '4px'}}>
+                                                What AI Sees {selectedItem.sceneType ? `(${selectedItem.sceneType})` : ''}:
+                                            </strong>
+                                            <p style={{color: '#e2e8f0', margin: 0, fontSize: '14px', lineHeight: '1.5'}}>{selectedItem.summary}</p>
+                                        </div>
+                                    )}
                                     {selectedItem.detections?.length > 0 ? (
                                         selectedItem.detections.map((det, idx) => (
-                                            <div key={idx} style={{background: '#22344d', padding: '20px', borderRadius: '12px', borderLeft: `4px solid ${det.color}`, marginBottom: '15px'}}>
-                                                <h4 style={{color: det.color, marginBottom: '12px', fontSize: '1.2rem'}}>{det.type} - Confidence: {det.confidence}%</h4>
-                                                <div style={{marginBottom: '15px'}}>
-                                                    <strong style={{color: '#c7ddff', display: 'block', marginBottom: '5px'}}>🇬🇧 English Solution:</strong>
-                                                    <p style={{color: 'white', fontSize: '15px', lineHeight: '1.5'}}>{det.solutionEnglish}</p>
+                                            <div key={idx} style={{background: '#22344d', padding: '20px', borderRadius: '12px', borderLeft: `4px solid ${det.color || '#38bdf8'}`, marginBottom: '15px'}}>
+                                                <h4 style={{color: det.color || '#38bdf8', marginBottom: '8px', fontSize: '1.15rem'}}>
+                                                    {det.type}{det.category ? ` [${det.category}]` : ''} — {det.severity || 'INFO'} ({det.confidence ?? 0}%)
+                                                </h4>
+                                                {det.description && (
+                                                    <p style={{color: '#cbd5e1', fontSize: '14px', marginTop: 0, marginBottom: '12px'}}>{det.description}</p>
+                                                )}
+                                                <div style={{marginBottom: '12px'}}>
+                                                    <strong style={{color: '#c7ddff', display: 'block', marginBottom: '4px'}}>🇬🇧 English Note / Action:</strong>
+                                                    <p style={{color: 'white', fontSize: '14.5px', lineHeight: '1.5', margin: 0}}>{det.solutionEnglish || 'No action required.'}</p>
                                                 </div>
-                                                <div>
-                                                    <strong style={{color: '#c7ddff', display: 'block', marginBottom: '5px'}}>🇮🇳 Kannada Solution (ಪರಿಹಾರ):</strong>
-                                                    <p style={{color: 'white', fontSize: '15px', lineHeight: '1.5'}}>{det.solutionKannada}</p>
-                                                </div>
+                                                {det.solutionKannada && (
+                                                    <div>
+                                                        <strong style={{color: '#c7ddff', display: 'block', marginBottom: '4px'}}>🇮🇳 Kannada Note (ಪರಿಹಾರ):</strong>
+                                                        <p style={{color: 'white', fontSize: '14.5px', lineHeight: '1.5', margin: 0}}>{det.solutionKannada}</p>
+                                                    </div>
+                                                )}
                                             </div>
                                         ))
                                     ) : (
-                                        <div style={{color: '#c7ddff', fontSize: '1.2rem', background: '#22344d', padding: '20px', borderRadius: '12px'}}>
-                                            No anomalies detected in this image.
+                                        <div style={{color: '#c7ddff', fontSize: '1.05rem', background: '#22344d', padding: '20px', borderRadius: '12px'}}>
+                                            No defects or anomalies detected in this image.
                                         </div>
                                     )}
                                 </div>
