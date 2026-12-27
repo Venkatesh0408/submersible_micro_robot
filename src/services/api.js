@@ -193,6 +193,10 @@ export async function updateCameraConfig(config) {
     });
 }
 
+export async function getDeviceRelayToken() {
+    return await safeFetchJson(`${BASE_URL}/api/device/relay-token`);
+}
+
 // Persistent User Robot & Dynamic Camera Configuration APIs
 export async function getRobotConfig() {
     return await safeFetchJson(`${BASE_URL}/api/robot/config`);

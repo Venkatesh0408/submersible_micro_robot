@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
     Camera,
     Cpu,
@@ -13,7 +14,9 @@ import {
     Loader2,
     BookOpen,
     ChevronDown,
-    ChevronUp
+    ChevronUp,
+    Smartphone,
+    KeyRound
 } from "lucide-react";
 import {
     getCameraStatus,
@@ -23,6 +26,7 @@ import {
     getNodeMcuMotorStatus,
     updateNodeMcuMotorConfig,
     getLiveSensorStatus,
+    getDeviceRelayToken,
     updateLiveSensorConfig,
     getAuthToken,
     isGuestToken
@@ -56,6 +60,7 @@ function formatAge(tsMs) {
 }
 
 export default function DeviceFleetBar() {
+    const navigate = useNavigate();
     const [cam, setCam] = useState({
         online: false,
         host: "",
@@ -687,6 +692,32 @@ export default function DeviceFleetBar() {
                         Gateway Relay
                     </span>
                     <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                        <button
+                            type="button"
+                            onClick={() => navigate("/phone-cam")}
+                            style={chipActionBtn}
+                            title="Open Phone / Browser Web Camera page (no IP Webcam app or Python gateway required)"
+                        >
+                            <Smartphone size={12} />
+                            Phone Web Cam
+                        </button>
+                        <button
+                            type="button"
+                            onClick={async () => {
+                                const res = await getDeviceRelayToken();
+                                if (res?.success && res?.token) {
+                                    await navigator.clipboard.writeText(res.token);
+                                    toast.success("Copied 30-day ESP Direct-to-Cloud relay token!");
+                                } else {
+                                    toast.error("Sign in with an Operator account to generate a 30-day ESP token.");
+                                }
+                            }}
+                            style={chipActionBtn}
+                            title="Copy a 30-day relay token for Direct-to-Render ESP firmware"
+                        >
+                            <KeyRound size={12} />
+                            30d ESP Token
+                        </button>
                         <button
                             type="button"
                             onClick={() => setTargetServer((v) => (v === "render" ? "origin" : "render"))}

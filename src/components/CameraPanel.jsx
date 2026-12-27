@@ -1,9 +1,11 @@
 import { useEffect, useState, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import { useMission } from "../context/MissionContext";
 import {
   WifiOff, Wifi, Camera, Video, CheckCircle, AlertTriangle,
-  Loader2, X, Maximize2, Minimize2, ZoomIn, Eye, Crosshair, Download, RefreshCw
+  Loader2, X, Maximize2, Minimize2, ZoomIn, Eye, Crosshair, Download, RefreshCw, Smartphone
 } from "lucide-react";
+import DeviceCameraStreamer from "./DeviceCameraStreamer";
 import {
   fetchMedia, captureEspSnapshot, getCameraStatus
 } from "../services/api";
@@ -13,7 +15,9 @@ const STANDARD_CAM_ENVIRONMENTS = ["Water Tank", "River", "Lake", "Pipeline", "D
 const btnGhost = { display: "inline-flex", alignItems: "center", gap: "7px", padding: "10px 14px", borderRadius: "10px", border: "1px solid rgba(255,255,255,.15)", background: "transparent", color: "#c7d5e6", fontWeight: 600, fontSize: "13px", cursor: "pointer" };
 
 export default function CameraPanel() {
+  const navigate = useNavigate();
   const { missionName, setMissionName, inspectionArea, setInspectionArea, missionStarted, missionPaused } = useMission();
+  const [showDeviceCamModal, setShowDeviceCamModal] = useState(false);
   const [isCustomEnv, setIsCustomEnv] = useState(() => Boolean(inspectionArea && !STANDARD_CAM_ENVIRONMENTS.includes(inspectionArea)));
 
   useEffect(() => {
@@ -319,17 +323,39 @@ export default function CameraPanel() {
             <Video size={22} className="text-cyan-500 animate-pulse" />
             📹 Mission Camera Control
           </h2>
-          <span className="map-status" style={{
-            background: espConnected ? '#15803d' : '#22d3ee',
-            color: '#ffffff',
-            padding: '6px 14px',
-            borderRadius: '25px',
-            fontWeight: 'bold',
-            fontSize: '12px',
-            boxShadow: espConnected ? '0 0 15px rgba(34,197,94,.4)' : '0 0 15px rgba(18,211,224,.4)'
-          }}>
-            {espConnected ? "LIVE ESP32-CAM" : "STANDBY RADAR"}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setShowDeviceCamModal(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                background: 'rgba(34, 211, 238, 0.14)',
+                color: '#67e8f9',
+                border: '1px solid rgba(34, 211, 238, 0.45)',
+                padding: '6px 12px',
+                borderRadius: '20px',
+                fontWeight: 700,
+                fontSize: '12px',
+                cursor: 'pointer'
+              }}
+              title="Use this phone or laptop camera directly in the browser without IP Webcam or Python gateway"
+            >
+              <Smartphone size={14} /> Web Cam
+            </button>
+            <span className="map-status" style={{
+              background: espConnected ? '#15803d' : '#22d3ee',
+              color: '#ffffff',
+              padding: '6px 14px',
+              borderRadius: '25px',
+              fontWeight: 'bold',
+              fontSize: '12px',
+              boxShadow: espConnected ? '0 0 15px rgba(34,197,94,.4)' : '0 0 15px rgba(18,211,224,.4)'
+            }}>
+              {espConnected ? "LIVE ESP32-CAM" : "STANDBY RADAR"}
+            </span>
+          </div>
         </div>
 
         {/* Inputs row */}
@@ -643,6 +669,80 @@ export default function CameraPanel() {
       )}
 
       {/* Lightbox Modal for Snapshot Inspection */}
+      {showDeviceCamModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.88)',
+            backdropFilter: 'blur(6px)',
+            zIndex: 9998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px'
+          }}
+          onClick={() => setShowDeviceCamModal(false)}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '720px',
+              background: '#0b1222',
+              border: '1px solid rgba(34, 211, 238, 0.45)',
+              borderRadius: '18px',
+              padding: '20px',
+              boxShadow: '0 0 30px rgba(34, 211, 238, 0.25)'
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, color: '#fff', fontSize: '18px' }}>📱 Browser / Phone Camera Streamer</h3>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeviceCamModal(false);
+                    navigate('/phone-cam');
+                  }}
+                  style={{
+                    background: 'rgba(34, 211, 238, 0.14)',
+                    color: '#22d3ee',
+                    border: '1px solid rgba(34, 211, 238, 0.35)',
+                    borderRadius: '8px',
+                    padding: '6px 10px',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  Open /phone-cam →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDeviceCamModal(false)}
+                  style={{
+                    background: 'rgba(255,255,255,0.1)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '50%',
+                    width: '32px',
+                    height: '32px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <DeviceCameraStreamer />
+          </div>
+        </div>
+      )}
+
       {lightboxImg && (
         <div className="camera-lightbox-modal" onClick={() => setLightboxImg(null)}>
           <div className="camera-lightbox-content" onClick={(e) => e.stopPropagation()}>

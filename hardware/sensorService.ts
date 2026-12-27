@@ -539,15 +539,21 @@ export class EspSensorService {
     return { readings, parsedFormat };
   }
 
+  private isRelayFresh(nowMs = Date.now()): boolean {
+    return Boolean(this.relayLastSeenAtMs && nowMs - this.relayLastSeenAtMs <= SENSOR_STALE_MS);
+  }
+
   public getSnapshot(isCloud: boolean): SensorStatusSnapshot {
     const now = Date.now();
-    const freshRef = isCloud ? this.relayLastSeenAtMs : this.lastSuccessAtMs;
-    const isFresh = Boolean(freshRef && now - freshRef <= SENSOR_STALE_MS);
-    const stale = Boolean(this.lastSuccessAtMs && now - this.lastSuccessAtMs > SENSOR_STALE_MS);
+    const directFresh = Boolean(this.lastSuccessAtMs && now - this.lastSuccessAtMs <= SENSOR_STALE_MS);
+    const relayFresh = this.isRelayFresh(now);
+    const useRelay = isCloud || (!directFresh && relayFresh);
+    const isFresh = useRelay ? relayFresh : directFresh;
+    const stale = Boolean(!isFresh && (useRelay ? this.relayLastSeenAtMs : this.lastSuccessAtMs));
     return {
       online: isFresh && !this.lastError,
       stale,
-      mode: isCloud ? "RELAY" : "DIRECT",
+      mode: useRelay ? "RELAY" : "DIRECT",
       targetUrl: this.targetUrl,
       targetHost: this.getTargetHost(),
       configuredPath: this.configuredPath,
@@ -566,7 +572,7 @@ export class EspSensorService {
   }
 
   public async checkStatus(isCloud: boolean): Promise<SensorStatusSnapshot> {
-    if (isCloud) {
+    if (isCloud || this.isRelayFresh()) {
       return this.getSnapshot(true);
     }
 

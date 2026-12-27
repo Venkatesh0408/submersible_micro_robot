@@ -1111,6 +1111,14 @@ function writeRelayMjpegFrame(client: express.Response, frame: Buffer): void {
   }
 }
 
+function isRelayFrameFresh(): boolean {
+  return Boolean(
+    latestRelayFrame &&
+      latestRelayFrameAtMs &&
+      Date.now() - latestRelayFrameAtMs <= CAMERA_RELAY_STALE_MS
+  );
+}
+
 function getCameraRelayStatus() {
   const ageMs = latestRelayFrameAtMs ? Date.now() - latestRelayFrameAtMs : null;
   const recent = relayFrameTimes.filter((t) => Date.now() - t <= 2000);
@@ -1180,7 +1188,7 @@ function handleCameraRelayStream(_req: express.Request, res: express.Response) {
 
 // Ping/Test ESP32-CAM Camera connection over WiFi
 const handleCamPing = async (_req: express.Request, res: express.Response) => {
-  if (isCloudRuntime()) return res.json(getCameraRelayStatus());
+  if (isCloudRuntime() || isRelayFrameFresh()) return res.json(getCameraRelayStatus());
   const targetUrl = hardwareAdapter.camera.getDefaultStreamUrl();
   const status = await hardwareAdapter.camera.pingCamera(targetUrl);
   if (!res.headersSent) {
@@ -1202,7 +1210,7 @@ app.get("/api/rpi-ping", handleCamPing);
 // Proxy ESP32-CAM MJPEG camera stream to avoid browser CORS/Mixed-Content issues.
 // Exclusively targets the backend-configured stream target to prevent arbitrary proxying.
 const handleCamProxy = (req: express.Request, res: express.Response) => {
-  if (isCloudRuntime()) return handleCameraRelayStream(req, res);
+  if (isCloudRuntime() || isRelayFrameFresh()) return handleCameraRelayStream(req, res);
   const targetUrl = hardwareAdapter.camera.getDefaultStreamUrl();
   hardwareAdapter.camera.proxyStream(targetUrl, req, res);
 };
@@ -1215,7 +1223,7 @@ app.get("/api/camera/stream", handleCamProxy);
 // Exclusively resolves backend-configured capture URL.
 const handleCamSnapshot = async (req: express.Request, res: express.Response) => {
   const { filename } = req.body || {};
-  if (isCloudRuntime()) {
+  if (isCloudRuntime() || isRelayFrameFresh()) {
     if (!latestRelayFrame || Date.now() - latestRelayFrameAtMs > CAMERA_RELAY_STALE_MS) {
       return res.status(503).json({ success: false, simulated: false, message: "Camera relay is offline. Start the laptop gateway before capturing." });
     }
@@ -1309,7 +1317,7 @@ app.post("/api/camera/config", requireAdmin, (req, res) => {
 });
 
 app.get("/api/camera/status", async (req, res) => {
-  if (isCloudRuntime()) {
+  if (isCloudRuntime() || isRelayFrameFresh()) {
     const relayStatus = getCameraRelayStatus();
     return res.json({
       success: true,
@@ -2537,17 +2545,24 @@ app.post("/api/motors/command", requireOperatorOrAdmin, async (req, res) => {
   res.status(result.success ? 200 : result.mode === "RELAY" ? 503 : 502).json(result);
 });
 
-app.get("/api/motors/relay/poll", requireOperatorOrAdmin, (req, res) => {
-  if (!isCloudRuntime() && !isLocalRequest(req)) {
-    return res.status(403).json({ success: false, message: "Motor relay is restricted in local mode." });
-  }
+app.get("/api/device/relay-token", requireOperatorOrAdmin, (req: AuthenticatedRequest, res) => {
+  const user: any = req.user || {};
+  const payload = {
+    id: user.id ?? 0,
+    username: user.username || "device_relay",
+    phone: user.phone || null,
+    role: user.role === "admin" ? "admin" : "operator",
+    purpose: "device-relay",
+  };
+  const token = jwt.sign(payload, JWT_SECRET, { expiresIn: "30d" });
+  res.json({ success: true, token, expiresIn: "30d" });
+});
+
+app.get("/api/motors/relay/poll", requireOperatorOrAdmin, (_req, res) => {
   res.json({ success: true, ...motorService.pollRelayCommands() });
 });
 
 app.post("/api/motors/relay/ack", requireOperatorOrAdmin, (req, res) => {
-  if (!isCloudRuntime() && !isLocalRequest(req)) {
-    return res.status(403).json({ success: false, message: "Motor relay is restricted in local mode." });
-  }
   const seq = Number(req.body?.seq);
   if (!Number.isInteger(seq) || seq <= 0) {
     return res.status(400).json({ success: false, message: "Valid positive integer seq is required." });
@@ -2614,9 +2629,6 @@ app.post("/api/sensors/live/config", requireOperatorOrAdmin, async (req: Authent
 });
 
 app.post("/api/sensors/live/relay/push", requireOperatorOrAdmin, (req, res) => {
-  if (!isCloudRuntime() && !isLocalRequest(req)) {
-    return res.status(403).json({ success: false, message: "Sensor relay is restricted in local mode." });
-  }
   const rawBody = typeof req.body?.rawBody === "string" ? req.body.rawBody : "";
   if (rawBody.length > SENSOR_RESPONSE_MAX_BYTES) {
     return res.status(413).json({ success: false, message: "Sensor payload exceeds 16 KB limit." });

@@ -38,14 +38,23 @@
 
 #include "esp_camera.h"
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include "esp_http_server.h"
 
 // ============================================================================
-// 1. WI-FI CONFIGURATION
+// 1. WI-FI & OPTIONAL DIRECT-TO-RENDER CLOUD RELAY
 // ============================================================================
 // Replace with your 2.4 GHz Wi-Fi Router or Phone Hotspot credentials:
 const char* WIFI_SSID     = "VENKYII";
 const char* WIFI_PASSWORD = "123456789";
+
+// Direct-to-Web Relay (No Python gateway required when connected to hotspot!)
+// Set DIRECT_CLOUD_RELAY = true and paste your 30-day token from Dashboard -> 30d ESP Token
+const bool  DIRECT_CLOUD_RELAY = false;
+const char* CLOUD_SERVER_URL   = "https://submersible-micro-robot.onrender.com";
+const char* CLOUD_RELAY_TOKEN  = "PASTE_30D_ESP_TOKEN_HERE";
+const unsigned long CLOUD_PUSH_INTERVAL_MS = 200; // ~5 FPS over TLS
 
 // Wi-Fi Access Point fallback (used when router/hotspot is unreachable)
 const char* AP_SSID       = "VSTY-ROBOT-CAM";
@@ -496,6 +505,41 @@ void setup() {
   startCameraServers();
 }
 
+void pushCloudFrameIfEnabled() {
+  if (!DIRECT_CLOUD_RELAY || WiFi.getMode() != WIFI_STA || WiFi.status() != WL_CONNECTED) return;
+  static unsigned long lastPushMs = 0;
+  if (millis() - lastPushMs < CLOUD_PUSH_INTERVAL_MS) return;
+  lastPushMs = millis();
+
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) return;
+
+  uint8_t *jpgBuf = fb->buf;
+  size_t jpgLen = fb->len;
+  bool converted = false;
+  if (fb->format != PIXFORMAT_JPEG) {
+    if (!frame2jpg(fb, 75, &jpgBuf, &jpgLen)) {
+      esp_camera_fb_return(fb);
+      return;
+    }
+    converted = true;
+  }
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  String url = String(CLOUD_SERVER_URL) + "/api/camera/relay/frame";
+  if (http.begin(client, url)) {
+    http.setTimeout(3500);
+    http.addHeader("Content-Type", "image/jpeg");
+    http.addHeader("Authorization", String("Bearer ") + CLOUD_RELAY_TOKEN);
+    http.POST(jpgBuf, jpgLen);
+    http.end();
+  }
+  if (converted && jpgBuf) free(jpgBuf);
+  esp_camera_fb_return(fb);
+}
+
 void loop() {
   // If in STA mode and connection dropped, reconnect automatically every 10 seconds
   if (WiFi.getMode() == WIFI_STA && WiFi.status() != WL_CONNECTED) {
@@ -505,6 +549,13 @@ void loop() {
       Serial.println("[Wi-Fi] Disconnected from network. Attempting reconnection...");
       WiFi.reconnect();
     }
+    delay(500);
+    return;
   }
-  delay(1000);
+  if (DIRECT_CLOUD_RELAY) {
+    pushCloudFrameIfEnabled();
+    delay(10);
+  } else {
+    delay(1000);
+  }
 }

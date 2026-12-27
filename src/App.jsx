@@ -20,6 +20,7 @@ const load = {
   RoutePlanner: () => import("./pages/RoutePlanner"),
   ImageAnalysis: () => import("./pages/ImageAnalysis"),
   History: () => import("./pages/History"),
+  PhoneCamera: () => import("./pages/PhoneCamera"),
   // NOTE: intentionally NOT in the idle-prefetch list below — three.js must never
   // load until /model is actually opened, so the homepage stays 3D-free.
   ModelViewer: () => import("./pages/ModelViewerPage"),
@@ -35,6 +36,7 @@ const Dashboard = lazy(load.Dashboard);
 const RoutePlanner = lazy(load.RoutePlanner);
 const ImageAnalysis = lazy(load.ImageAnalysis);
 const History = lazy(load.History);
+const PhoneCamera = lazy(load.PhoneCamera);
 const ModelViewerPage = lazy(load.ModelViewer);
 
 const ProtectedRoute = ({ children }) => {
@@ -136,6 +138,7 @@ function AnimatedRoutes() {
 
               {/* Protected non-keep-alive routes */}
               <Route path="/history" element={<ProtectedRoute><History /></ProtectedRoute>} />
+              <Route path="/phone-cam" element={<ProtectedRoute><PhoneCamera /></ProtectedRoute>} />
 
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

@@ -32,6 +32,8 @@
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecureBearSSL.h>
 
 // L298N Motor Driver Pins (NodeMCU ESP8266)
 #define IN1 D0
@@ -47,6 +49,13 @@ const char* AP_PASSWORD = "12345678";
 const bool  USE_STATION_WIFI = false;
 const char* STA_SSID         = "YOUR_WIFI_SSID";
 const char* STA_PASSWORD     = "YOUR_WIFI_PASSWORD";
+
+// Optional Direct-to-Cloud Relay (no laptop Python gateway needed when USE_STATION_WIFI = true)
+// Paste your 30-day token from Dashboard -> 30d ESP Token
+const bool  DIRECT_CLOUD_RELAY = false;
+const char* CLOUD_SERVER_URL   = "https://submersible-micro-robot.onrender.com";
+const char* CLOUD_RELAY_TOKEN  = "PASTE_30D_ESP_TOKEN_HERE";
+const unsigned long CLOUD_POLL_INTERVAL_MS = 250;
 
 // Optional Dead-Man Safety Timeout (ms). Set > 0 to auto-stop if idle; 0 disables auto-stop (latch mode).
 const unsigned long MOTOR_SAFETY_TIMEOUT_MS = 0;
@@ -252,8 +261,82 @@ void setup() {
   Serial.println("Web Server Started on Port 80");
 }
 
+void executeMotorRouteName(const String& route) {
+  if (route == "/p1forward")       { pair1Forward(); lastStatusMessage = "Pair 1 Forward"; }
+  else if (route == "/p1reverse")  { pair1Reverse(); lastStatusMessage = "Pair 1 Reverse"; }
+  else if (route == "/p1stop")     { pair1Stop();    lastStatusMessage = "Pair 1 Stopped"; }
+  else if (route == "/p2forward")  { pair2Forward(); lastStatusMessage = "Pair 2 Forward"; }
+  else if (route == "/p2reverse")  { pair2Reverse(); lastStatusMessage = "Pair 2 Reverse"; }
+  else if (route == "/p2stop")     { pair2Stop();    lastStatusMessage = "Pair 2 Stopped"; }
+  else if (route == "/allforward") { allForward();   lastStatusMessage = "All Motors Forward"; }
+  else if (route == "/allreverse") { allReverse();   lastStatusMessage = "All Motors Reverse"; }
+  else if (route == "/left")       { turnLeft();     lastStatusMessage = "Turning Left"; }
+  else if (route == "/right")      { turnRight();    lastStatusMessage = "Turning Right"; }
+  else if (route == "/stop")       { stopAll();      lastStatusMessage = "All Motors Stopped"; }
+  lastCommandAtMs = millis();
+}
+
+void pollCloudRelayIfEnabled() {
+  if (!DIRECT_CLOUD_RELAY || !USE_STATION_WIFI || WiFi.status() != WL_CONNECTED) return;
+  static unsigned long lastPollMs = 0;
+  if (millis() - lastPollMs < CLOUD_POLL_INTERVAL_MS) return;
+  lastPollMs = millis();
+
+  std::unique_ptr<BearSSL::WiFiClientSecure> client(new BearSSL::WiFiClientSecure);
+  client->setInsecure();
+  HTTPClient http;
+  String pollUrl = String(CLOUD_SERVER_URL) + "/api/motors/relay/poll";
+  if (!http.begin(*client, pollUrl)) return;
+  http.setTimeout(2500);
+  http.addHeader("Authorization", String("Bearer ") + CLOUD_RELAY_TOKEN);
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    return;
+  }
+  String body = http.getString();
+  http.end();
+
+  // Lightweight parse for {"commands":[{"seq":123,"paths":["/allforward"]}]}
+  int pos = 0;
+  while (true) {
+    int seqIdx = body.indexOf("\"seq\":", pos);
+    if (seqIdx < 0) break;
+    long seq = body.substring(seqIdx + 6).toInt();
+    int pIdx = body.indexOf("\"paths\":[", seqIdx);
+    if (pIdx < 0) break;
+    int arrEnd = body.indexOf("]", pIdx);
+    if (arrEnd < 0) break;
+    String pathsChunk = body.substring(pIdx + 9, arrEnd);
+
+    int qStart = 0;
+    while (true) {
+      int s1 = pathsChunk.indexOf("\"", qStart);
+      if (s1 < 0) break;
+      int s2 = pathsChunk.indexOf("\"", s1 + 1);
+      if (s2 < 0) break;
+      executeMotorRouteName(pathsChunk.substring(s1 + 1, s2));
+      qStart = s2 + 1;
+    }
+
+    if (seq > 0) {
+      HTTPClient ackHttp;
+      String ackUrl = String(CLOUD_SERVER_URL) + "/api/motors/relay/ack";
+      if (ackHttp.begin(*client, ackUrl)) {
+        ackHttp.setTimeout(2000);
+        ackHttp.addHeader("Content-Type", "application/json");
+        ackHttp.addHeader("Authorization", String("Bearer ") + CLOUD_RELAY_TOKEN);
+        ackHttp.POST("{\"seq\":" + String(seq) + ",\"success\":true,\"responseText\":\"OK\"}");
+        ackHttp.end();
+      }
+    }
+    pos = arrEnd + 1;
+  }
+}
+
 void loop() {
   server.handleClient();
+  pollCloudRelayIfEnabled();
 
   if (MOTOR_SAFETY_TIMEOUT_MS > 0 &&
       (strcmp(pair1State, "STOP") != 0 || strcmp(pair2State, "STOP") != 0) &&

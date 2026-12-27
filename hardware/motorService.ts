@@ -277,9 +277,11 @@ export class NodeMcuMotorService {
   public getSnapshot(isCloud: boolean): MotorStatusSnapshot {
     const now = Date.now();
     const directRecent = Boolean(this.lastSuccessAtMs && now - this.lastSuccessAtMs <= 15000);
+    const relayOnline = this.isRelayOnline(now);
+    const useRelay = isCloud || (!directRecent && relayOnline);
     return {
-      online: isCloud ? this.isRelayOnline(now) : directRecent,
-      mode: isCloud ? "RELAY" : "DIRECT",
+      online: useRelay ? relayOnline : directRecent,
+      mode: useRelay ? "RELAY" : "DIRECT",
       targetUrl: this.targetUrl,
       targetHost: this.getTargetHost(),
       pair1: this.pair1,
@@ -293,7 +295,7 @@ export class NodeMcuMotorService {
   }
 
   public async checkStatus(isCloud: boolean): Promise<MotorStatusSnapshot> {
-    if (isCloud) {
+    if (isCloud || this.isRelayOnline()) {
       return this.getSnapshot(true);
     }
 
@@ -344,7 +346,7 @@ export class NodeMcuMotorService {
   }
 
   public async executeCommand(cmd: MotorCommandId, isCloud: boolean): Promise<MotorCommandResult> {
-    if (isCloud) {
+    if (isCloud || this.isRelayOnline()) {
       return this.enqueueRelayCommand(cmd);
     }
     return this.executeDirectCommand(cmd);
