@@ -17,8 +17,7 @@ const btnGhost = { display: "inline-flex", alignItems: "center", gap: "7px", pad
 export default function CameraPanel() {
   const navigate = useNavigate();
   const { missionName, setMissionName, inspectionArea, setInspectionArea, missionStarted, missionPaused } = useMission();
-  const [inlineWebCamActive, setInlineWebCamActive] = useState(false);
-  const [webCamStreaming, setWebCamStreaming] = useState(false);
+  const [showDeviceCamModal, setShowDeviceCamModal] = useState(false);
   const [isCustomEnv, setIsCustomEnv] = useState(() => Boolean(inspectionArea && !STANDARD_CAM_ENVIRONMENTS.includes(inspectionArea)));
 
   useEffect(() => {
@@ -327,40 +326,34 @@ export default function CameraPanel() {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <button
               type="button"
-              onClick={() => {
-                setInlineWebCamActive((prev) => {
-                  const next = !prev;
-                  if (!next) setWebCamStreaming(false);
-                  return next;
-                });
-              }}
+              onClick={() => setShowDeviceCamModal(true)}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '5px',
-                background: inlineWebCamActive ? 'rgba(34, 197, 94, 0.22)' : 'rgba(34, 211, 238, 0.14)',
-                color: inlineWebCamActive ? '#4ade80' : '#67e8f9',
-                border: `1px solid ${inlineWebCamActive ? '#22c55e' : 'rgba(34, 211, 238, 0.45)'}`,
+                background: 'rgba(34, 211, 238, 0.14)',
+                color: '#67e8f9',
+                border: '1px solid rgba(34, 211, 238, 0.45)',
                 padding: '6px 12px',
                 borderRadius: '20px',
                 fontWeight: 700,
                 fontSize: '12px',
                 cursor: 'pointer'
               }}
-              title="Run your phone or laptop camera directly inside this viewport (no app or Python gateway)"
+              title="Use this phone or laptop camera directly in the browser without IP Webcam or Python gateway"
             >
-              <Smartphone size={14} /> {inlineWebCamActive ? "Stop Web Cam" : "Web Cam"}
+              <Smartphone size={14} /> Web Cam
             </button>
             <span className="map-status" style={{
-              background: (webCamStreaming || espConnected) ? '#15803d' : '#22d3ee',
+              background: espConnected ? '#15803d' : '#22d3ee',
               color: '#ffffff',
               padding: '6px 14px',
               borderRadius: '25px',
               fontWeight: 'bold',
               fontSize: '12px',
-              boxShadow: (webCamStreaming || espConnected) ? '0 0 15px rgba(34,197,94,.4)' : '0 0 15px rgba(18,211,224,.4)'
+              boxShadow: espConnected ? '0 0 15px rgba(34,197,94,.4)' : '0 0 15px rgba(18,211,224,.4)'
             }}>
-              {webCamStreaming ? "LIVE WEB CAM" : espConnected ? "LIVE ESP32-CAM" : "STANDBY RADAR"}
+              {espConnected ? "LIVE ESP32-CAM" : "STANDBY RADAR"}
             </span>
           </div>
         </div>
@@ -450,13 +443,7 @@ export default function CameraPanel() {
           }}
           className={marineFilter ? "marine-vision-filter" : ""}
         >
-          {inlineWebCamActive ? (
-            <DeviceCameraStreamer
-              inlineMode
-              autoStart
-              onStreamStateChange={setWebCamStreaming}
-            />
-          ) : espConnected ? (
+          {espConnected ? (
             <img
               key={streamKey}
               src={`${streamUrl}?k=${streamKey}`}
@@ -502,7 +489,7 @@ export default function CameraPanel() {
         </div>
 
         {/* Tactical Reticle & Corner Brackets Overlay */}
-        {showReticle && !inlineWebCamActive && (
+        {showReticle && (
           <div className="hud-reticle-overlay">
             <div className="hud-corner hud-corner-tl" />
             <div className="hud-corner hud-corner-tr" />
@@ -533,11 +520,11 @@ export default function CameraPanel() {
             width: "10px",
             height: "10px",
             borderRadius: "50%",
-            background: missionPaused ? "#eab308" : (webCamStreaming || espConnected) ? "#22c55e" : "#22d3ee",
-            boxShadow: (webCamStreaming || espConnected) ? "0 0 10px #22c55e" : "0 0 10px #22d3ee"
+            background: missionPaused ? "#eab308" : espConnected ? "#22c55e" : "#22d3ee",
+            boxShadow: espConnected ? "0 0 10px #22c55e" : "0 0 10px #22d3ee"
           }} />
           <span style={{ color: "#ffffff", fontSize: "12px", fontWeight: "bold" }}>
-            {missionPaused ? "MISSION PAUSED" : webCamStreaming ? "LIVE WEB CAM" : inlineWebCamActive ? "WEB CAM STARTING" : espConnected ? "LIVE ESP32-CAM" : "RADAR SIMULATION ACTIVE"}
+            {missionPaused ? "MISSION PAUSED" : espConnected ? "LIVE ESP32-CAM" : "RADAR SIMULATION ACTIVE"}
           </span>
         </div>
 
@@ -682,6 +669,80 @@ export default function CameraPanel() {
       )}
 
       {/* Lightbox Modal for Snapshot Inspection */}
+      {showDeviceCamModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.88)',
+            backdropFilter: 'blur(6px)',
+            zIndex: 9998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px'
+          }}
+          onClick={() => setShowDeviceCamModal(false)}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '720px',
+              background: '#0b1222',
+              border: '1px solid rgba(34, 211, 238, 0.45)',
+              borderRadius: '18px',
+              padding: '20px',
+              boxShadow: '0 0 30px rgba(34, 211, 238, 0.25)'
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+              <h3 style={{ margin: 0, color: '#fff', fontSize: '18px' }}>📱 Browser / Phone Camera Streamer</h3>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeviceCamModal(false);
+                    navigate('/phone-cam');
+                  }}
+                  style={{
+                    background: 'rgba(34, 211, 238, 0.14)',
+                    color: '#22d3ee',
+                    border: '1px solid rgba(34, 211, 238, 0.35)',
+                    borderRadius: '8px',
+                    padding: '6px 10px',
+                    fontSize: '12px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  Open /phone-cam →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDeviceCamModal(false)}
+                  style={{
+                    background: 'rgba(255,255,255,0.1)',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '50%',
+                    width: '32px',
+                    height: '32px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <DeviceCameraStreamer />
+          </div>
+        </div>
+      )}
+
       {lightboxImg && (
         <div className="camera-lightbox-modal" onClick={() => setLightboxImg(null)}>
           <div className="camera-lightbox-content" onClick={(e) => e.stopPropagation()}>
