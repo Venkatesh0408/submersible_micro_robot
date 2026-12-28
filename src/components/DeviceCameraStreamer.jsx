@@ -3,7 +3,7 @@ import { authFetch, getAuthToken, isGuestToken } from "../services/api";
 import { toast } from "./Toast";
 import { Camera, Square, Play, RefreshCw, AlertTriangle } from "lucide-react";
 
-export default function DeviceCameraStreamer({ onStreamStateChange }) {
+export default function DeviceCameraStreamer({ onStreamStateChange, inlineMode = false, autoStart = false }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
@@ -159,6 +159,14 @@ export default function DeviceCameraStreamer({ onStreamStateChange }) {
     [facingMode, onStreamStateChange, sendFrameOnce, stopCamera, targetFps]
   );
 
+  const autoStartedRef = useRef(false);
+  useEffect(() => {
+    if (autoStart && !autoStartedRef.current) {
+      autoStartedRef.current = true;
+      startCamera();
+    }
+  }, [autoStart, startCamera]);
+
   const switchLens = () => {
     const next = facingMode === "environment" ? "user" : "environment";
     setFacingMode(next);
@@ -166,6 +174,145 @@ export default function DeviceCameraStreamer({ onStreamStateChange }) {
       startCamera(next);
     }
   };
+
+  if (inlineMode) {
+    return (
+      <div style={{ position: "relative", width: "100%", height: "100%", background: "#020611", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          style={{
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            display: isStreaming ? "block" : "none"
+          }}
+        />
+        {!isStreaming && (
+          <div style={{ textAlign: "center", color: "#94a3b8", padding: "24px", maxWidth: "420px", zIndex: 15 }}>
+            <Camera size={38} style={{ color: "#22d3ee", marginBottom: "8px" }} />
+            <div style={{ color: "#e2e8f0", fontWeight: 700, fontSize: "14px" }}>
+              {errorMsg ? "Camera Could Not Start" : "Web Camera Ready"}
+            </div>
+            <div style={{ fontSize: "12px", marginTop: "6px", color: errorMsg ? "#fca5a5" : "#94a3b8", lineHeight: 1.45 }}>
+              {errorMsg || "Tap Start Camera Stream to show live video right here and send frames to AI Image Analysis."}
+            </div>
+            <button
+              type="button"
+              onClick={() => startCamera()}
+              style={{
+                marginTop: "12px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                background: "linear-gradient(135deg, #16a34a, #15803d)",
+                color: "#fff",
+                border: "none",
+                borderRadius: "10px",
+                padding: "9px 16px",
+                fontWeight: 700,
+                fontSize: "12.5px",
+                cursor: "pointer"
+              }}
+            >
+              <Play size={14} /> Start Camera Stream
+            </button>
+          </div>
+        )}
+
+        {/* Compact inline overlay controls bar */}
+        <div
+          style={{
+            position: "absolute",
+            top: "12px",
+            right: "12px",
+            display: "flex",
+            gap: "6px",
+            alignItems: "center",
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+            zIndex: 25
+          }}
+        >
+          {isStreaming && (
+            <span
+              style={{
+                background: "rgba(2, 6, 23, 0.85)",
+                color: "#4ade80",
+                border: "1px solid rgba(74, 222, 128, 0.45)",
+                borderRadius: "999px",
+                padding: "4px 10px",
+                fontSize: "10.5px",
+                fontWeight: 700
+              }}
+            >
+              {measuredFps} FPS · {lastKb} KB
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={switchLens}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              background: "rgba(15, 23, 42, 0.88)",
+              color: "#e2e8f0",
+              border: "1px solid rgba(34, 211, 238, 0.45)",
+              borderRadius: "8px",
+              padding: "5px 9px",
+              fontWeight: 600,
+              fontSize: "11px",
+              cursor: "pointer"
+            }}
+            title="Switch Back / Front Camera"
+          >
+            <RefreshCw size={12} /> {facingMode === "environment" ? "Back" : "Front"}
+          </button>
+          <select
+            aria-label="Stream FPS"
+            value={targetFps}
+            disabled={isStreaming}
+            onChange={(e) => setTargetFps(Number(e.target.value))}
+            style={{
+              background: "rgba(15, 23, 42, 0.88)",
+              color: "#e2e8f0",
+              border: "1px solid rgba(34, 211, 238, 0.35)",
+              borderRadius: "8px",
+              padding: "4px 6px",
+              fontSize: "11px"
+            }}
+          >
+            <option value={5}>5 FPS</option>
+            <option value={10}>10 FPS</option>
+            <option value={15}>15 FPS</option>
+          </select>
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={stopCamera}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+                background: "rgba(220, 38, 38, 0.9)",
+                color: "#fff",
+                border: "none",
+                borderRadius: "8px",
+                padding: "5px 10px",
+                fontWeight: 700,
+                fontSize: "11px",
+                cursor: "pointer"
+              }}
+            >
+              <Square size={12} /> Stop
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
