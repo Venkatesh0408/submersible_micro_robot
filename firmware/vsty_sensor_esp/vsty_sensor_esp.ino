@@ -36,13 +36,13 @@
 #endif
 
 // 1. Hotspot / Router Wi-Fi (2.4 GHz — same hotspot as Motor ESP)
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID     = "Army";
+const char* WIFI_PASSWORD = "123456789";
 
 // 2. Direct-to-Render Cloud Relay (paste token from Dashboard -> 30d ESP Token)
 const bool  DIRECT_CLOUD_RELAY = true;
 const char* CLOUD_SERVER_URL   = "https://submersible-micro-robot.onrender.com";
-const char* CLOUD_RELAY_TOKEN  = "PASTE_30D_ESP_TOKEN_HERE";
+const char* CLOUD_RELAY_TOKEN  = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwidXNlcm5hbWUiOiJ2ZW5rYXRlc2gwNDA4IiwicGhvbmUiOm51bGwsInJvbGUiOiJvcGVyYXRvciIsInB1cnBvc2UiOiJkZXZpY2UtcmVsYXkiLCJpYXQiOjE3OTg0MTg0MjcsImV4cCI6MTgwMTAxMDQyN30.OEnTkuripdZehBDUXqGQfH6NUsonN6wVZemOuX0Xn5Y";
 const unsigned long PUSH_INTERVAL_MS = 1500;
 
 unsigned long lastReconnectAttemptMs = 0;
@@ -53,6 +53,28 @@ bool warnedMissingToken = false;
 
 bool isConfigured(const char* val, const char* placeholder) {
   return val != nullptr && val[0] != '\0' && strcmp(val, placeholder) != 0;
+}
+
+// Optional HC-SR04 / JSN-SR04T Ultrasonic Sensor (set USE_ULTRASONIC = true once wired)
+const bool USE_ULTRASONIC = false;
+#ifdef ESP32
+  const int TRIG_PIN = 5;
+  const int ECHO_PIN = 18;
+#else
+  const int TRIG_PIN = D5;   // GPIO14 on NodeMCU ESP8266
+  const int ECHO_PIN = D6;   // GPIO12 on NodeMCU ESP8266 (use voltage divider from 5V Echo!)
+#endif
+
+float readUltrasonicCm() {
+  if (!USE_ULTRASONIC) return -1.0f;
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000UL);
+  if (duration == 0) return -1.0f;
+  return (duration * 0.0343f) / 2.0f;
 }
 
 String buildSensorJson() {
@@ -66,6 +88,12 @@ String buildSensorJson() {
   json += "\"turbidity\":" + String(turbidity, 1) + ",";
   json += "\"voltage\":" + String(voltage, 2) + ",";
   json += "\"rawAdc\":" + String(rawAdc) + ",";
+  if (USE_ULTRASONIC) {
+    float distCm = readUltrasonicCm();
+    if (distCm > 0.0f) {
+      json += "\"distance\":" + String(distCm, 1) + ",";
+    }
+  }
   json += "\"rssi\":" + String(WiFi.RSSI());
   json += "}";
   return json;
@@ -153,6 +181,11 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.println("=== VSTY Live Sensor Node (Option A) ===");
+
+  if (USE_ULTRASONIC) {
+    pinMode(TRIG_PIN, OUTPUT);
+    pinMode(ECHO_PIN, INPUT);
+  }
 
   if (!isConfigured(WIFI_SSID, "YOUR_WIFI_SSID")) {
     Serial.println("[WiFi] Set WIFI_SSID and WIFI_PASSWORD before uploading.");

@@ -11,7 +11,8 @@ import {
     getHardwareStatus,
     getNodeMcuMotorStatus,
     sendNodeMcuMotorCommand,
-    updateNodeMcuMotorConfig
+    updateNodeMcuMotorConfig,
+    getLiveSensorStatus
 } from "../services/api";
 import {
     Sliders,
@@ -71,19 +72,61 @@ export default function MissionToolbar() {
     });
     const [holdToDrive, setHoldToDrive] = useState(() => {
         try {
-            const v = localStorage.getItem("vsty:motor:holdToDrive");
+            // Default to Latch mode (false) so directions stay running until STOP is pressed.
+            const v = localStorage.getItem("vsty:motor:holdToDrive_v2");
+            return v === null ? false : v === "true";
+        } catch {
+            return false;
+        }
+    });
+    const [latchedDir, setLatchedDir] = useState(null);
+    const latchedDirRef = useRef(null);
+    latchedDirRef.current = latchedDir;
+
+    // Ultrasonic Obstacle Motor Control (reads live "distance" / "ultrasonic" from ESP #3)
+    const [ultrasonicEnabled, setUltrasonicEnabled] = useState(() => {
+        try {
+            const v = localStorage.getItem("vsty:motor:ultrasonicEnabled");
             return v === null ? true : v === "true";
         } catch {
             return true;
         }
     });
+    const [ultrasonicThresholdCm, setUltrasonicThresholdCm] = useState(() => {
+        try {
+            const n = Number(localStorage.getItem("vsty:motor:ultrasonicThresholdCm"));
+            return Number.isFinite(n) && n >= 5 && n <= 300 ? n : 25;
+        } catch {
+            return 25;
+        }
+    });
+    const [ultrasonicAction, setUltrasonicAction] = useState(() => {
+        try {
+            const v = localStorage.getItem("vsty:motor:ultrasonicAction");
+            return ["stop", "right", "left", "allreverse"].includes(v) ? v : "stop";
+        } catch {
+            return "stop";
+        }
+    });
+    const [ultrasonicState, setUltrasonicState] = useState({
+        online: false,
+        distanceCm: null,
+        triggered: false,
+        lastActionAtMs: 0,
+        lastMessage: "Waiting for ultrasonic sensor data"
+    });
+    const ultrasonicTriggeredRef = useRef(false);
+    const ultrasonicResumeDirRef = useRef(null);
 
     useEffect(() => {
         try {
             localStorage.setItem("vsty:motor:driveWithDpad", String(driveMotorsWithDpad));
-            localStorage.setItem("vsty:motor:holdToDrive", String(holdToDrive));
+            localStorage.setItem("vsty:motor:holdToDrive_v2", String(holdToDrive));
+            localStorage.setItem("vsty:motor:ultrasonicEnabled", String(ultrasonicEnabled));
+            localStorage.setItem("vsty:motor:ultrasonicThresholdCm", String(ultrasonicThresholdCm));
+            localStorage.setItem("vsty:motor:ultrasonicAction", ultrasonicAction);
         } catch {}
-    }, [driveMotorsWithDpad, holdToDrive]);
+    }, [driveMotorsWithDpad, holdToDrive, ultrasonicEnabled, ultrasonicThresholdCm, ultrasonicAction]);
     const lastMotorToastAtRef = useRef(0);
     const [editingMotorIp, setEditingMotorIp] = useState(false);
     const editingMotorIpRef = useRef(false);
@@ -224,11 +267,21 @@ export default function MissionToolbar() {
 
     function stopHandler() {
         stopMission();
+        if (moveIntervalRef.current) {
+            clearInterval(moveIntervalRef.current);
+            moveIntervalRef.current = null;
+        }
+        activeDirRef.current = null;
+        setActiveDir(null);
+        latchedDirRef.current = null;
+        setLatchedDir(null);
+        ultrasonicTriggeredRef.current = false;
+        ultrasonicResumeDirRef.current = null;
         setMovementStatus("STOPPED");
         if (driveMotorsWithDpad) {
             sendMotorCommand("stop", { silent: true });
         }
-        toast.info("Mission stopped — stop command sent to motors");
+        toast.info("All motors stopped");
     }
 
     function homeHandler() {
@@ -249,6 +302,10 @@ export default function MissionToolbar() {
         }
         activeDirRef.current = null;
         setActiveDir(null);
+        latchedDirRef.current = null;
+        setLatchedDir(null);
+        ultrasonicTriggeredRef.current = false;
+        ultrasonicResumeDirRef.current = null;
         emergencyStop();
         setHwEstop(true);
         setHwArmed(false);
@@ -261,15 +318,21 @@ export default function MissionToolbar() {
 
     // Direction Movement Logic (WASD & Keyboard + D-Pad -> Simulation + NodeMCU L298N)
     const startMoving = useCallback((dir) => {
-        if (activeDirRef.current === dir && moveIntervalRef.current) return;
+        if (!holdToDrive && latchedDirRef.current === dir && moveIntervalRef.current) return;
+        if (holdToDrive && activeDirRef.current === dir && moveIntervalRef.current) return;
         if (moveIntervalRef.current) {
             clearInterval(moveIntervalRef.current);
             moveIntervalRef.current = null;
         }
         activeDirRef.current = dir;
         setActiveDir(dir);
-        const label = dir === "up" ? "FORWARD" : dir === "down" ? "REVERSE" : dir === "left" ? "TURNING LEFT" : "TURNING RIGHT";
-        setMovementStatus(label);
+        if (!holdToDrive) {
+            latchedDirRef.current = dir;
+            setLatchedDir(dir);
+            ultrasonicTriggeredRef.current = false;
+        }
+        const dirLabel = dir === "up" ? "FORWARD" : dir === "down" ? "REVERSE" : dir === "left" ? "TURNING LEFT" : "TURNING RIGHT";
+        setMovementStatus(!holdToDrive ? `${dirLabel} (LATCHED)` : dirLabel);
         manualMove(dir);
         if (driveMotorsWithDpad) {
             const cmd = dir === "up" ? "allforward" : dir === "down" ? "allreverse" : dir;
@@ -283,9 +346,11 @@ export default function MissionToolbar() {
         moveIntervalRef.current = setInterval(() => {
             manualMove(dir);
         }, 100);
-    }, [manualMove, driveMotorsWithDpad, sendMotorCommand]);
+    }, [manualMove, driveMotorsWithDpad, holdToDrive, sendMotorCommand]);
 
     const stopMoving = useCallback((expectedDir = null) => {
+        // In Latch mode, releasing the arrow button or key keeps motors running until STOP / E-Stop!
+        if (!holdToDrive) return;
         if (expectedDir && activeDirRef.current !== expectedDir) return;
         const wasMoving = activeDirRef.current !== null;
         if (moveIntervalRef.current) {
@@ -297,10 +362,139 @@ export default function MissionToolbar() {
         setMovementStatus((prev) =>
             prev !== "SURVEYING" && prev !== "EMERGENCY STOP" ? "IDLE" : prev
         );
-        if (wasMoving && driveMotorsWithDpad && holdToDrive) {
+        if (wasMoving && driveMotorsWithDpad) {
             sendMotorCommand("stop", { silent: true });
         }
     }, [driveMotorsWithDpad, holdToDrive, sendMotorCommand]);
+
+    // Live Ultrasonic Sensor -> Automatic Motor Control (ESP #3 -> ESP #2)
+    useEffect(() => {
+        let isMounted = true;
+        const checkUltrasonic = async () => {
+            try {
+                const res = await getLiveSensorStatus(true);
+                if (!isMounted || !res || !res.success) return;
+                const readings = Array.isArray(res.readings) ? res.readings : [];
+                const distItem = readings.find((r) => {
+                    const k = String(r?.key || "").toLowerCase();
+                    return k === "distance" || k === "ultrasonic" || k === "distance_cm" || k === "sonar";
+                });
+                const isLive = Boolean(res.online && !res.stale);
+                const distanceCm = distItem && Number.isFinite(Number(distItem.value))
+                    ? Number(distItem.value)
+                    : null;
+
+                if (!isLive || distanceCm === null) {
+                    setUltrasonicState((prev) => ({
+                        ...prev,
+                        online: false,
+                        distanceCm: null,
+                        triggered: false,
+                        lastMessage: isLive
+                            ? "Sensor online — waiting for distance/ultrasonic value"
+                            : "Waiting for ultrasonic sensor data"
+                    }));
+                    return;
+                }
+
+                const obstacleNow = distanceCm > 0 && distanceCm <= ultrasonicThresholdCm;
+                if (!ultrasonicEnabled) {
+                    ultrasonicTriggeredRef.current = false;
+                    ultrasonicResumeDirRef.current = null;
+                    setUltrasonicState((prev) => ({
+                        ...prev,
+                        online: true,
+                        distanceCm,
+                        triggered: false,
+                        lastMessage: obstacleNow
+                            ? `Guard off — obstacle at ${distanceCm.toFixed(1)} cm`
+                            : `Guard off — clear (${distanceCm.toFixed(1)} cm)`
+                    }));
+                    return;
+                }
+
+                const isForwardRunning =
+                    latchedDirRef.current === "up" ||
+                    activeDirRef.current === "up" ||
+                    (motorState.pair1 === "FORWARD" && motorState.pair2 === "FORWARD");
+
+                if (obstacleNow && !ultrasonicTriggeredRef.current) {
+                    const shouldAct = isForwardRunning || ultrasonicAction !== "stop" || latchedDirRef.current !== null;
+                    if (shouldAct && driveMotorsWithDpad && !hwEstop) {
+                        ultrasonicTriggeredRef.current = true;
+                        ultrasonicResumeDirRef.current = latchedDirRef.current;
+                        const label =
+                            ultrasonicAction === "stop" ? "AUTO-STOP"
+                            : ultrasonicAction === "right" ? "AUTO-TURN RIGHT"
+                            : ultrasonicAction === "left" ? "AUTO-TURN LEFT"
+                            : "AUTO-REVERSE";
+                        setMovementStatus(`${label} (${distanceCm.toFixed(0)} cm)`);
+                        if (ultrasonicAction === "stop") {
+                            if (moveIntervalRef.current) {
+                                clearInterval(moveIntervalRef.current);
+                                moveIntervalRef.current = null;
+                            }
+                            activeDirRef.current = null;
+                            setActiveDir(null);
+                            latchedDirRef.current = null;
+                            setLatchedDir(null);
+                        }
+                        await sendMotorCommand(ultrasonicAction, { silent: true });
+                        toast.warning(
+                            `Obstacle at ${distanceCm.toFixed(1)} cm (≤ ${ultrasonicThresholdCm} cm) → ${label}`,
+                            { title: "Ultrasonic Guard" }
+                        );
+                        setUltrasonicState({
+                            online: true,
+                            distanceCm,
+                            triggered: true,
+                            lastActionAtMs: Date.now(),
+                            lastMessage: `Obstacle ${distanceCm.toFixed(1)} cm → ${label}`
+                        });
+                        return;
+                    }
+                } else if (!obstacleNow && ultrasonicTriggeredRef.current) {
+                    ultrasonicTriggeredRef.current = false;
+                    const resumeDir = ultrasonicResumeDirRef.current;
+                    ultrasonicResumeDirRef.current = null;
+                    if (ultrasonicAction !== "stop" && resumeDir === "up" && driveMotorsWithDpad && !hwEstop) {
+                        latchedDirRef.current = "up";
+                        setLatchedDir("up");
+                        setMovementStatus("FORWARD (LATCHED)");
+                        await sendMotorCommand("allforward", { silent: true });
+                    }
+                }
+
+                setUltrasonicState((prev) => ({
+                    ...prev,
+                    online: true,
+                    distanceCm,
+                    triggered: obstacleNow && ultrasonicTriggeredRef.current,
+                    lastMessage: obstacleNow
+                        ? `Obstacle ${distanceCm.toFixed(1)} cm (≤ ${ultrasonicThresholdCm} cm)`
+                        : `Clear: ${distanceCm.toFixed(1)} cm`
+                }));
+            } catch {
+                // Keep UI resilient on transient poll failure
+            }
+        };
+
+        checkUltrasonic();
+        const timer = setInterval(checkUltrasonic, 1500);
+        return () => {
+            isMounted = false;
+            clearInterval(timer);
+        };
+    }, [
+        driveMotorsWithDpad,
+        hwEstop,
+        motorState.pair1,
+        motorState.pair2,
+        sendMotorCommand,
+        ultrasonicAction,
+        ultrasonicEnabled,
+        ultrasonicThresholdCm
+    ]);
 
     // Keep latest callbacks in refs so keyboard/window safety listeners never reset mid-hold
     const startMovingRef = useRef(startMoving);
@@ -538,7 +732,7 @@ export default function MissionToolbar() {
                 }}>
                     <div />
                     <button
-                        style={{ ...dPadBtn, border: activeDir === "up" ? "2px solid #22d3ee" : dPadBtn.border }}
+                        style={{ ...dPadBtn, border: (activeDir === "up" || latchedDir === "up") ? "2px solid #22d3ee" : dPadBtn.border, boxShadow: latchedDir === "up" ? "0 0 12px rgba(34,211,238,0.55)" : "none" }}
                         onPointerDown={() => startMoving("up")}
                         onPointerUp={() => stopMoving("up")}
                         onPointerCancel={() => stopMoving("up")}
@@ -549,7 +743,7 @@ export default function MissionToolbar() {
                     </button>
                     <div />
                     <button
-                        style={{ ...dPadBtn, border: activeDir === "left" ? "2px solid #22d3ee" : dPadBtn.border }}
+                        style={{ ...dPadBtn, border: (activeDir === "left" || latchedDir === "left") ? "2px solid #22d3ee" : dPadBtn.border, boxShadow: latchedDir === "left" ? "0 0 12px rgba(34,211,238,0.55)" : "none" }}
                         onPointerDown={() => startMoving("left")}
                         onPointerUp={() => stopMoving("left")}
                         onPointerCancel={() => stopMoving("left")}
@@ -559,7 +753,7 @@ export default function MissionToolbar() {
                         ◀
                     </button>
                     <button
-                        style={{ ...dPadBtn, border: activeDir === "down" ? "2px solid #22d3ee" : dPadBtn.border }}
+                        style={{ ...dPadBtn, border: (activeDir === "down" || latchedDir === "down") ? "2px solid #22d3ee" : dPadBtn.border, boxShadow: latchedDir === "down" ? "0 0 12px rgba(34,211,238,0.55)" : "none" }}
                         onPointerDown={() => startMoving("down")}
                         onPointerUp={() => stopMoving("down")}
                         onPointerCancel={() => stopMoving("down")}
@@ -569,7 +763,7 @@ export default function MissionToolbar() {
                         ▼
                     </button>
                     <button
-                        style={{ ...dPadBtn, border: activeDir === "right" ? "2px solid #22d3ee" : dPadBtn.border }}
+                        style={{ ...dPadBtn, border: (activeDir === "right" || latchedDir === "right") ? "2px solid #22d3ee" : dPadBtn.border, boxShadow: latchedDir === "right" ? "0 0 12px rgba(34,211,238,0.55)" : "none" }}
                         onPointerDown={() => startMoving("right")}
                         onPointerUp={() => stopMoving("right")}
                         onPointerCancel={() => stopMoving("right")}
@@ -584,11 +778,11 @@ export default function MissionToolbar() {
                 <div style={{ display: "flex", flexDirection: "column", gap: "8px", flex: 1, minWidth: "220px" }}>
                     <div style={{ display: "flex", gap: "8px" }}>
                         <button
-                            style={{ ...actionBtn(missionStarted ? "#0284c7" : "#16a34a"), flex: 1 }}
-                            onClick={missionStarted ? stopHandler : startHandler}
+                            style={{ ...actionBtn((missionStarted || latchedDir) ? "#0284c7" : "#16a34a"), flex: 1 }}
+                            onClick={(missionStarted || latchedDir) ? stopHandler : startHandler}
                         >
-                            {missionStarted ? <Square size={14} /> : <Play size={14} />}
-                            {missionStarted ? "STOP" : "START SURVEY"}
+                            {(missionStarted || latchedDir) ? <Square size={14} /> : <Play size={14} />}
+                            {(missionStarted || latchedDir) ? "STOP" : "START SURVEY"}
                         </button>
                         <button
                             style={{ ...actionBtn(missionPaused ? "#0284c7" : "#d97706"), flex: 1, opacity: missionStarted ? 1 : 0.5 }}
@@ -681,11 +875,25 @@ export default function MissionToolbar() {
 
                         <button
                             type="button"
-                            onClick={() => setHoldToDrive((v) => !v)}
-                            style={miniChipBtn}
-                            title="Hold mode stops motors on release; Latch keeps them running until Stop or Space E-Stop"
+                            onClick={() => {
+                                setHoldToDrive((v) => {
+                                    const next = !v;
+                                    if (next && latchedDirRef.current) {
+                                        latchedDirRef.current = null;
+                                        setLatchedDir(null);
+                                    }
+                                    return next;
+                                });
+                            }}
+                            style={{
+                                ...miniChipBtn,
+                                background: !holdToDrive ? "rgba(34, 211, 238, 0.22)" : miniChipBtn.background,
+                                color: !holdToDrive ? "#22d3ee" : miniChipBtn.color,
+                                borderColor: !holdToDrive ? "#22d3ee" : "rgba(148, 163, 184, 0.35)"
+                            }}
+                            title="Latch keeps motors running until you press STOP or Space E-Stop; Hold stops on release"
                         >
-                            {holdToDrive ? "Hold" : "Latch"}
+                            {holdToDrive ? "Hold" : "Latch (On)"}
                         </button>
 
                         <span style={{ fontSize: "11px", color: "#38bdf8", fontFamily: "monospace" }}>
@@ -745,6 +953,77 @@ export default function MissionToolbar() {
                 )}
 
                 <ThrusterSchematic pair1={motorState.pair1} pair2={motorState.pair2} />
+
+                {/* Ultrasonic Obstacle Motor Control */}
+                <div style={{
+                    background: "rgba(8, 14, 26, 0.9)",
+                    border: `1px solid ${ultrasonicState.triggered ? "rgba(245, 158, 11, 0.65)" : "rgba(34, 211, 238, 0.2)"}`,
+                    borderRadius: "10px",
+                    padding: "8px 10px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "6px"
+                }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "8px" }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "11.5px", fontWeight: 700, color: "#e2e8f0", cursor: "pointer" }}>
+                            <input
+                                type="checkbox"
+                                checked={ultrasonicEnabled}
+                                onChange={(e) => setUltrasonicEnabled(e.target.checked)}
+                            />
+                            Ultrasonic Motor Guard
+                        </label>
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap", fontSize: "11px", color: "#94a3b8" }}>
+                            <span>≤</span>
+                            <input
+                                type="number"
+                                min={5}
+                                max={300}
+                                value={ultrasonicThresholdCm}
+                                onChange={(e) => {
+                                    const n = Number(e.target.value);
+                                    if (Number.isFinite(n)) setUltrasonicThresholdCm(Math.max(5, Math.min(300, Math.round(n))));
+                                }}
+                                style={{
+                                    width: "52px",
+                                    background: "#0f172a",
+                                    border: "1px solid rgba(56, 189, 248, 0.35)",
+                                    borderRadius: "5px",
+                                    color: "#e2e8f0",
+                                    padding: "2px 5px",
+                                    fontSize: "11px",
+                                    fontFamily: "monospace"
+                                }}
+                            />
+                            <span>cm →</span>
+                            <select
+                                aria-label="Ultrasonic obstacle action"
+                                value={ultrasonicAction}
+                                onChange={(e) => setUltrasonicAction(e.target.value)}
+                                style={{
+                                    background: "#0f172a",
+                                    border: "1px solid rgba(56, 189, 248, 0.35)",
+                                    borderRadius: "5px",
+                                    color: "#e2e8f0",
+                                    padding: "2px 6px",
+                                    fontSize: "11px"
+                                }}
+                            >
+                                <option value="stop">Auto-Stop</option>
+                                <option value="right">Turn Right</option>
+                                <option value="left">Turn Left</option>
+                                <option value="allreverse">Reverse</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div style={{
+                        fontSize: "11px",
+                        fontFamily: "monospace",
+                        color: ultrasonicState.triggered ? "#fbbf24" : ultrasonicState.online ? "#4ade80" : "#94a3b8"
+                    }}>
+                        {ultrasonicState.lastMessage}
+                    </div>
+                </div>
 
                 <div style={{
                     fontSize: "11.5px",
